@@ -1,0 +1,91 @@
+name: build-deb
+
+on:
+  push:
+    branches: [ main ]
+    paths-ignore:
+      - '**.md'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: build deb (macOS + Xcode toolchain -> FAT arm64+arm64e)
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: |
+          sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+          xcodebuild -version
+
+      - name: Setup Theos
+        run: |
+          set -euo pipefail
+          export THEOS="$HOME/theos"
+          for i in 1 2 3; do
+            if git clone --depth 1 --recursive https://github.com/theos/theos.git "$THEOS"; then break; fi
+            rm -rf "$THEOS"
+            echo "theos clone attempt $i failed; retrying in 30s"
+            sleep 30
+            [ "$i" = 3 ] && exit 1
+          done
+          test -x "$THEOS/bin/logos.pl"
+          echo "THEOS=$THEOS" >> "$GITHUB_ENV"
+
+      - name: Install ldid
+        run: |
+          set -u
+          for i in 1 2 3; do
+            if brew install ldid dpkg xz; then break; fi
+            echo "brew attempt $i failed; retrying in 30s"
+            sleep 30
+          done
+          if ! command -v ldid >/dev/null 2>&1; then
+            echo "brew did not provide ldid; downloading Procursus binary"
+            sudo curl -fL --retry 5 --retry-delay 10 \
+              -o /usr/local/bin/ldid \
+              https://github.com/ProcursusTeam/ldid/releases/latest/download/ldid_macosx_x86_64
+            sudo chmod +x /usr/local/bin/ldid
+          fi
+          command -v ldid >/dev/null || { echo "ldid still missing"; exit 1; }
+          ldid -V || true
+          command -v dpkg-deb >/dev/null || { echo "dpkg-deb missing"; exit 1; }
+
+      - name: Bump version
+        run: |
+          BASE=$(grep -m1 '^Version:' control | sed 's/^Version:[[:space:]]*//' | sed 's/+build\..*$//')
+          NEW="${BASE}+build.${{ github.run_number }}"
+          sed -i '' "s/^Version:.*/Version: $NEW/" control
+          echo "VERSION=$NEW" >> "$GITHUB_ENV"
+
+      - name: Fix maintainer-script perms (Windows checkout loses exec bit)
+        run: |
+          chmod 755 layout/DEBIAN/postinst layout/DEBIAN/prerm 2>/dev/null || true
+          # CRLF 是 deb 维护脚本 ENOENT 的老坑，统一归 LF
+          find layout/DEBIAN -type f -exec perl -pi -e 's/\r$//' {} \; 2>/dev/null || true
+          file layout/DEBIAN/postinst || true
+
+      - name: Build
+        run: |
+          export THEOS="$HOME/theos"
+          export PATH="$THEOS/bin:$PATH"
+          make package FINALPACKAGE=1 DEBUG=0 2>&1 | tee build.log
+
+      - name: Assert FAT slices in tweak dylib
+        run: |
+          set -euo pipefail
+          DYLIB=$(find .theos/obj -name 'VideoDiag.dylib' | head -1)
+          test -n "$DYLIB"
+          # 硬规则 3：相册是 arm64e 进程、微信/QQ 是 arm64 进程 → 双切片缺一不可
+          lipo -info "$DYLIB" | tee /dev/stderr | grep -q 'arm64 \+arm64e\|arm64e \+arm64'
+
+      - name: Upload deb
+        uses: actions/upload-artifact@v4
+        with:
+          name: VideoDiag-${{ env.VERSION }}
+          path: packages/*.deb
+          if-no-files-found: error

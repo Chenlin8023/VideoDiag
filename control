@@ -1,0 +1,9 @@
+Package: com.chenlin8023.videodiag
+Name: 相册视频诊断 (VideoDiag)
+Version: 0.1.0
+Architecture: iphoneos-arm64e
+Description: 诊断"用一段时间后相册视频无法播放"：注入相册/微信/QQ 记录播放失败细节、注入清单与解码探针；root 守护采样媒体守护进程并聚合日志。纯只读观察，不改变任何系统行为。
+Maintainer: Chenlin8023
+Author: Chenlin8023
+Section: Utilities
+Depends: mobilesubstrate | ellekit | libhooker, firmware (>= 16.0)

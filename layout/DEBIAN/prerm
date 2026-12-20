@@ -1,0 +1,4 @@
+#!/bin/sh
+# VideoDiag prerm（RootHide / roothide 原生包）
+launchctl bootout system/com.chenlin8023.videodiagd >/dev/null 2>&1 || true
+exit 0

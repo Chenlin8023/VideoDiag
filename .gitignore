@@ -1,0 +1,7 @@
+.theos/
+packages/
+obj/
+_syntaxcheck.log
+*.deb
+.build/
+*.ninja

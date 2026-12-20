@@ -1,0 +1,23 @@
+#!/bin/sh
+# VideoDiag postinst（RootHide / roothide 原生包，iphoneos-arm64e）
+# 参考 Apelin：维护脚本运行在 jbroot 语境（普通路径=jbroot 内文件）；
+# 真实文件系统（/var/mobile/...）要走 /rootfs 前缀；launchctl 的 plist 路径不带前缀。
+
+REAL_VAR=""
+[ -d /rootfs/var/mobile ] && REAL_VAR=/rootfs/var/mobile
+[ -z "$REAL_VAR" ] && [ -d /var/mobile ] && REAL_VAR=/var/mobile
+
+# 守护进程可执行位（构建期硬断言之外的兜底，硬规则 7）
+chmod 0755 /usr/libexec/videodiagd 2>/dev/null || true
+chmod 0755 /Library/MobileSubstrate/DynamicLibraries/VideoDiag.dylib 2>/dev/null || true
+
+# 日志目录（真实文件系统，Filza 取数通道）
+mkdir -p "$REAL_VAR/Library/Logs/VideoDiag" 2>/dev/null || true
+chown 501:501 "$REAL_VAR/Library/Logs/VideoDiag" 2>/dev/null || true
+chmod 0755 "$REAL_VAR/Library/Logs/VideoDiag" 2>/dev/null || true
+
+# 装载 root 采样守护（先卸旧再装，保证改版后重启生效）
+launchctl bootout system/com.chenlin8023.videodiagd >/dev/null 2>&1 || true
+launchctl bootstrap system /Library/LaunchDaemons/com.chenlin8023.videodiagd.plist 2>&1 || true
+
+exit 0
