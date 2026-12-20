@@ -53,12 +53,16 @@ extern const CFStringRef kVTVideoDecoderSpecification_EnableHardwareAcceleratedV
 #endif
 
 #define VD_LOG_PATH_REL @"Library/Logs/VideoDiag.log"
-#define VD_TRIGGER_REL  @"Library/Logs/VideoDiag.trigger"
+#define VD_LOG_CACHE_REL @"Library/Caches/VideoDiag.log"
+#define VD_LOG_TMP_NAME  @"VideoDiag.log"
+#define VD_TRIGGER_NAME  @"VideoDiag.trigger"
 #define VD_PROBE_NAME   @"videodiag-probe.mp4"
 #define VD_ROTATE_BYTES (2 * 1024 * 1024)
 #define VD_ROTATE_KEEP  (1024 * 1024)
 #define VD_MAX_ITEMS    256
 #define VD_NOTIF_NAME   "com.chenlin8023.videodiag.snapshot"
+#define VD_NOTIF_LOADED "com.chenlin8023.videodiag.loaded"
+#define VD_NOTIF_HB     "com.chenlin8023.videodiag.hb"
 
 static os_log_t vd_oslog;
 static FILE *vd_fp;
@@ -109,12 +113,55 @@ static NSString *vd_wall(void) {
 
 // -------------------------------------------------------------------- 日志
 
+// 日志落点按优先级解析：Library/Logs（首选，守护聚合器认这个）→ Library/Caches → tmp。
+// build.1 教训：容器里默认没有 Library/Logs 目录，不建目录 fopen 会静默失败，
+// 结果"没有 VideoDiag.log"被误读成"没注入"。
+static NSString *vd_log_path;
+
+static NSString *vd_resolve_log_path(void) {
+    if (vd_log_path) return vd_log_path;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray<NSString *> *cands = @[
+        [NSHomeDirectory() stringByAppendingPathComponent:VD_LOG_PATH_REL],
+        [NSHomeDirectory() stringByAppendingPathComponent:VD_LOG_CACHE_REL],
+        [NSTemporaryDirectory() stringByAppendingPathComponent:VD_LOG_TMP_NAME],
+    ];
+    for (NSString *p in cands) {
+        NSString *dir = [p stringByDeletingLastPathComponent];
+        BOOL isDir = NO;
+        if (![fm fileExistsAtPath:dir isDirectory:&isDir] || !isDir) {
+            NSError *err = nil;
+            if (![fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:&err]) {
+                if (vd_oslog) os_log(vd_oslog, "VideoDiag logdir create failed %{public}@ : %{public}@", dir, err ?: @"-");
+                continue;
+            }
+        }
+        if (![fm isWritableFileAtPath:dir]) {
+            if (vd_oslog) os_log(vd_oslog, "VideoDiag logdir not writable %{public}@", dir);
+            continue;
+        }
+        vd_log_path = p;
+        break;
+    }
+    if (vd_oslog)
+        os_log(vd_oslog, "VideoDiag logfile=%{public}@ home=%{public}@",
+            vd_log_path ?: @"(none, os_log only)", NSHomeDirectory());
+    return vd_log_path;
+}
+
+// 向守护进程报平安：notify state 带 pid，守护侧用 proc_name 还原进程名后落盘——
+// 这条通道不依赖任何文件写入，是"tweak 到底注入了没有"的独立证据。
+static void vd_notify(const char *name) {
+    int tok = 0;
+    if (notify_register_check(name, &tok) == NOTIFY_STATUS_OK)
+        notify_set_state(tok, (uint64_t)getpid());
+    notify_post(name);
+}
+
 static void vd_log_raw(NSString *line) {
     pthread_mutex_lock(&vd_log_mutex);
-    if (!vd_fp) {
-        NSString *p = [NSHomeDirectory() stringByAppendingPathComponent:VD_LOG_PATH_REL];
-        vd_fp = fopen(p.fileSystemRepresentation, "a");
-    }
+    NSString *path = vd_resolve_log_path();
+    if (!vd_fp && path) vd_fp = fopen(path.fileSystemRepresentation, "a");
     if (vd_fp) {
         fseek(vd_fp, 0, SEEK_END);
         long sz = ftell(vd_fp);
@@ -124,9 +171,8 @@ static void vd_log_raw(NSString *line) {
                 fseek(vd_fp, sz - keep, SEEK_SET);
                 char *buf = (char *)malloc((size_t)keep);
                 size_t n = buf ? fread(buf, 1, (size_t)keep, vd_fp) : 0;
-                NSString *p = [NSHomeDirectory() stringByAppendingPathComponent:VD_LOG_PATH_REL];
                 fclose(vd_fp);
-                vd_fp = fopen(p.fileSystemRepresentation, "w");
+                vd_fp = path ? fopen(path.fileSystemRepresentation, "w") : NULL;
                 if (vd_fp && n) fwrite(buf, 1, n, vd_fp);
                 free(buf);
                 if (vd_fp) fprintf(vd_fp, "\n[rotate] log trimmed to last %ld bytes\n", keep);
@@ -147,7 +193,8 @@ static void vd_log(NSString *fmt, ...) {
     va_end(a);
     NSString *full = [NSString stringWithFormat:@"[%@ %8.1f] %@", vd_wall(), vd_uptime(), line];
     vd_log_raw(full);
-    if (vd_oslog) os_log(vd_oslog, "%{public}s", full.UTF8String);
+    // os_log 文本自带 VideoDiag 字样：PC 侧 `pymobiledevice3 syslog live -m ideoDiag` 一把抓出 tweak 与守护
+    if (vd_oslog) os_log(vd_oslog, "VideoDiag %{public}s", full.UTF8String);
     pthread_mutex_lock(&vd_log_mutex);
     if (!vd_recent) vd_recent = [NSMutableArray new];
     [vd_recent addObject:line];
@@ -839,15 +886,23 @@ static void vd_generate_probe(void) {
 
 static void vd_heartbeat_once(void) {
     vd_log(@"%@", vd_metrics_line());
-    NSString *trig = [NSHomeDirectory() stringByAppendingPathComponent:VD_TRIGGER_REL];
-    if ([[NSFileManager defaultManager] fileExistsAtPath:trig]) {
-        [[NSFileManager defaultManager] removeItemAtPath:trig error:nil];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    // 触发文件两处都认：固定 Library/Logs（README 写法）与实际日志文件旁边
+    NSMutableArray<NSString *> *trigs = [NSMutableArray arrayWithObject:
+        [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Logs/VideoDiag.trigger"]];
+    if (vd_log_path)
+        [trigs addObject:[[vd_log_path stringByDeletingLastPathComponent] stringByAppendingPathComponent:VD_TRIGGER_NAME]];
+    for (NSString *trig in trigs) {
+        if (![fm fileExistsAtPath:trig]) continue;
+        [fm removeItemAtPath:trig error:nil];
         vd_log(@"[trigger] manual trigger file seen — 全套探针（含音频会话）");
         dispatch_async(vd_q, ^{
             vd_forensics(@"manual-trigger", nil);
             vd_probe_audio_session();
         });
+        break;
     }
+    vd_notify(VD_NOTIF_HB);
 }
 
 %ctor {
@@ -872,6 +927,7 @@ static void vd_heartbeat_once(void) {
         NSString *bid = [NSBundle mainBundle].bundleIdentifier ?: @"(none)";
         vd_log(@"===== LOAD VideoDiag build=%s proc=%@ pid=%d bundle=%@ uptime=%.1fh =====",
             VD_STR(VD_BUILD), NSProcessInfo.processInfo.processName, getpid(), bid, vd_uptime());
+        vd_log(@"[log] file=%@", vd_log_path ?: @"(none: 文件写入全部失败，仅 os_log)");
 
         vd_collect_dyld();
         for (NSString *l in [vd_dyld_summary componentsSeparatedByString:@"\n"])
@@ -905,5 +961,7 @@ static void vd_heartbeat_once(void) {
 
         %init;
         vd_log(@"[ctor] hooks installed");
+        // 向守护进程报"我已注入"：不依赖文件写入的独立证据链
+        vd_notify(VD_NOTIF_LOADED);
     }
 }

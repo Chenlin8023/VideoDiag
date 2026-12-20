@@ -57,6 +57,8 @@ extern int proc_pid_rusage(int pid, int flavor, void *buffer);
 #endif
 
 #define VD_NOTIFY_NAME "com.chenlin8023.videodiag.snapshot"
+#define VD_NOTIF_LOADED "com.chenlin8023.videodiag.loaded"
+#define VD_NOTIF_HB     "com.chenlin8023.videodiag.hb"
 #define VD_SAMPLE_SEC  30
 #define VD_IOKIT_SEC   300
 #define VD_CRASH_SEC   30
@@ -427,7 +429,20 @@ static void vd_watch_crash(void) {
 
 // ------------------------------------------------------ 4) 容器日志聚合
 
-struct agg_off { char uuid[96]; long off; struct agg_off *next; };
+// tweak 日志落点（与 VideoDiag.xm 的解析顺序一致）：Library/Logs → Library/Caches → tmp
+static const char *g_log_cands[] = { "Library/Logs/VideoDiag.log", "Library/Caches/VideoDiag.log", "tmp/VideoDiag.log", NULL };
+// 关注的宿主（容器元数据里的 MCMMetadataIdentifier 以明文出现，字节匹配即可）
+static const char *g_target_bundles[] = {
+    "com.apple.mobileslideshow", "com.tencent.xin", "com.apple.PhotosUIService", "com.apple.PhotosPicker", NULL
+};
+
+struct agg_off {
+    char uuid[96];
+    char bundle[128];   // 命中的 bundle id，未命中为空
+    char src[512];      // 实际使用的日志相对路径
+    long off;
+    struct agg_off *next;
+};
 static struct agg_off *g_offsets;
 static int vd_agg_fail_count = 0;
 
@@ -439,11 +454,29 @@ static struct agg_off *vd_offset_slot(const char *uuid) {
     }
     o = (struct agg_off *)malloc(sizeof(struct agg_off));
     if (!o) return NULL;
+    memset(o, 0, sizeof(*o));
     snprintf(o->uuid, sizeof(o->uuid), "%s", uuid);
-    o->off = 0;
     o->next = g_offsets;
     g_offsets = o;
     return o;
+}
+
+static void vd_bundle_for_container(const char *appsdir, const char *uuid, char *out, size_t outsz) {
+    out[0] = 0;
+    char p[1100];
+    snprintf(p, sizeof(p), "%s/%s/.com.apple.mobile_container_manager.metadata.plist", appsdir, uuid);
+    FILE *f = fopen(p, "rb");
+    if (!f) return;
+    char buf[16384];
+    size_t n = fread(buf, 1, sizeof(buf), f);
+    fclose(f);
+    for (int i = 0; g_target_bundles[i]; i++) {
+        size_t bl = strlen(g_target_bundles[i]);
+        if (n >= bl && memmem(buf, n, g_target_bundles[i], bl)) {
+            snprintf(out, outsz, "%s", g_target_bundles[i]);
+            return;
+        }
+    }
 }
 
 static void vd_aggregate_logs(void) {
@@ -459,32 +492,56 @@ static void vd_aggregate_logs(void) {
     struct dirent *e;
     while ((e = readdir(d)) != NULL) {
         if (e->d_name[0] == '.') continue;
-        char logp[1024];
-        snprintf(logp, sizeof(logp), "%s/%s/Library/Logs/VideoDiag.log", appsdir, e->d_name);
-        struct stat st;
-        if (stat(logp, &st) != 0 || st.st_size == 0 || !S_ISREG(st.st_mode)) continue;
         struct agg_off *slot = vd_offset_slot(e->d_name);
         if (!slot) break;
+        if (!slot->bundle[0] && !slot->src[0]) {
+            // 首次见到该容器：识别归属并记一条映射，Filza 里照着 UUID 就能直接找到
+            char bundle[128];
+            vd_bundle_for_container(appsdir, e->d_name, bundle, sizeof(bundle));
+            if (bundle[0]) {
+                snprintf(slot->bundle, sizeof(slot->bundle), "%s", bundle);
+                vd_log("[container] %s -> %s/%s", bundle, appsdir, e->d_name);
+            }
+        }
+        if (!slot->bundle[0]) continue;   // 只聚合关注宿主的容器，别的 App 不碰
+
+        char logp[1200];
+        struct stat st;
+        int have = 0;
+        for (int c = 0; g_log_cands[c] && !have; c++) {
+            // 已锁定某个落点后就不再换（避免两处都有时来回跳）
+            if (slot->src[0] && strcmp(slot->src, g_log_cands[c]) != 0) continue;
+            snprintf(logp, sizeof(logp), "%s/%s/%s", appsdir, e->d_name, g_log_cands[c]);
+            if (stat(logp, &st) == 0 && S_ISREG(st.st_mode)) {
+                if (!slot->src[0]) snprintf(slot->src, sizeof(slot->src), "%s", g_log_cands[c]);
+                have = 1;
+            }
+        }
+        if (!have || st.st_size == 0) continue;
         long off = slot->off;
         if (st.st_size < off) {
-            vd_log("[agg] container %.8s 日志被裁剪（rotate），重读全量", e->d_name);
+            vd_log("[agg] %s 日志被裁剪（rotate），重读全量", slot->bundle);
             off = 0;
         }
         if (st.st_size == off) continue;
         FILE *src = fopen(logp, "rb");
         if (!src) continue;
-        char outp[800];
-        snprintf(outp, sizeof(outp), "%s/combined-%.8s.log", g_bases[0].logdir, e->d_name);
+        const char *shortn = strrchr(slot->bundle, '.');
+        shortn = shortn ? shortn + 1 : slot->bundle;
+        char outp[820];
+        snprintf(outp, sizeof(outp), "%s/combined-%s.log", g_bases[0].logdir, shortn);
         FILE *dst = fopen(outp, "a");
         if (!dst) { fclose(src); continue; }
         if (off == 0) {
             char first[512];
             first[0] = 0;
             if (fgets(first, sizeof(first), src)) {
-                fprintf(dst, "[agg-head] container=%.8s first-line: %s\n", e->d_name,
-                    strtok(first, "\n") ?: "");
-                vd_log("[agg] container %.8s 新发现 → %s", e->d_name, outp);
+                char *nl = strchr(first, '\n');
+                if (nl) *nl = 0;
+                fprintf(dst, "[agg-head] bundle=%s container=%.8s src=%s\n    %s\n",
+                    slot->bundle, e->d_name, slot->src, first);
             }
+            vd_log("[agg] %s 新发现日志 → %s", slot->bundle, outp);
         }
         fseek(src, off, SEEK_SET);
         char buf[65536];
@@ -499,6 +556,26 @@ static void vd_aggregate_logs(void) {
         fclose(src);
     }
     closedir(d);
+}
+
+// ------------------------------------------- 4b) tweak 侧"我已注入"/心跳通知
+
+static int vd_hb_seen[1024];
+
+static void vd_tweak_notify(const char *kind, int token, int throttle) {
+    uint64_t state = 0;
+    notify_get_state(token, &state);
+    int pid = (int)state;
+    char name[128] = "?";
+    if (pid <= 0 || proc_name(pid, name, sizeof(name)) <= 0) snprintf(name, sizeof(name), "?");
+    if (throttle) {
+        int slot = pid > 0 ? pid % 1024 : 1023;
+        int n = ++vd_hb_seen[slot];
+        if (n != 1 && n % 10 != 0) return;   // 首次 + 每 10 次记一条（心跳 60s ≈ 每 10 分钟）
+        vd_log("[tweak] heartbeat pid=%d proc=%s (第 %d 次)", pid, name, n);
+    } else {
+        vd_log("[tweak] LOADED pid=%d proc=%s —— 注入层已在目标进程就位", pid, name);
+    }
 }
 
 // ------------------------------------------------------------- 5) 快照
@@ -620,6 +697,18 @@ int main(int argc, char **argv) {
         });
     if (nstat != NOTIFY_STATUS_OK)
         vd_log("[notify] register failed %u（trigger 文件兜底仍可用）", nstat);
+
+    // tweak 侧"我已注入"/心跳：不依赖文件写入的独立证据链
+    dispatch_queue_t nq = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+    int tok_loaded = NOTIFY_TOKEN_INVALID, tok_hb = NOTIFY_TOKEN_INVALID;
+    uint32_t s1 = notify_register_dispatch(VD_NOTIF_LOADED, &tok_loaded, nq,
+        ^(int t) { vd_tweak_notify("loaded", t, 0); });
+    uint32_t s2 = notify_register_dispatch(VD_NOTIF_HB, &tok_hb, nq,
+        ^(int t) { vd_tweak_notify("hb", t, 1); });
+    if (s1 != NOTIFY_STATUS_OK || s2 != NOTIFY_STATUS_OK)
+        vd_log("[notify] tweak 通道注册失败 loaded=%u hb=%u", s1, s2);
+    else
+        vd_log("[notify] 已监听 tweak 加载/心跳通知（注入层就位会在这里出现 [tweak] LOADED）");
 
     double t0 = vd_mono();
     double next_iokit = t0 + 5, next_agg = t0 + 10, now;

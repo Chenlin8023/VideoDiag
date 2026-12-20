@@ -35,13 +35,19 @@ iPhone 15 Pro / iOS 17.2.1 / RootHide：用一段时间后相册视频播不了�
 
 ```
 /var/mobile/Library/Logs/VideoDiag/
+  install.log         安装时 launchd 对本任务的理解（program 路径/state/last exit code）——排障第一站
   daemon-stdout.log   守护进程启动诊断（pid/uid/可执行路径/三个候选基址探测）+ 非采样类事件回显
   daemon-stderr.log   launchd 标准错误
   sampler.log         守护进程采样（进程 PID/fd/内存、IOKit、崩溃事件、RESTART 行；2MiB 裁剪）
-  combined-*.log      宿主进程 tweak 日志的聚合副本（agg-head 行标明归属容器）
+  combined-<宿主>.log 宿主进程 tweak 日志的聚合副本（mobileslideshow=相册 / xin=微信）
   snapshot-*.txt      快照（notify 或 trigger 触发时生成）
-<各容器>/Library/Logs/VideoDiag.log   tweak 原始日志（2MiB 自动裁剪留尾部 1MiB）
+<各容器>/Library/Logs/VideoDiag.log   tweak 原始日志（目录不存在会自动创建；不可写则退到 Library/Caches、tmp）
 ```
+
+**装好后 60 秒内应看到的三行关键证据**（都在上面这个目录里）：
+1. `daemon-stdout.log`：`videodiagd build=… start pid=…` —— 守护进程真的在跑；
+2. `sampler.log` 或 `daemon-stdout.log`：`[container] com.apple.mobileslideshow -> /var/mobile/Containers/Data/Application/<UUID>` —— 相册容器是哪个文件夹；
+3. 同处 `[tweak] LOADED pid=… proc=MobileSlideShow` —— 注入层在相册进程里就位（走 Darwin 通知，不依赖文件写入）。
 
 > 守护进程会把 sampler.log **镜像到所有可写候选目录**（`/private/var/mobile`、`/rootfs/var/mobile`、
 > `/var/mobile` 三者去重后的真实位置）。`daemon-stdout.log` 的 `[path]` 行会列出它选了哪个、
@@ -53,17 +59,18 @@ iPhone 15 Pro / iOS 17.2.1 / RootHide：用一段时间后相册视频播不了�
   `Library/Logs/` 下新建文件 `VideoDiag.trigger`（Filza 长按 → New File），心跳 60s 内消费并删除。
 - **守护进程快照**：在 `/var/mobile/Library/Logs/VideoDiag/` 下新建文件 `trigger`。
 - PC 侧（iOS 17.2.1 免管理员隧道可用）：
-  `pymobiledevice3 syslog live -m videodiagd` 看守护进程 os_log，
-  `pymobiledevice3 syslog live -m com.chenlin8023.videodiag` 看 tweak 镜像。
+  `pymobiledevice3 syslog live -m ideoDiag`（一个关键字同时抓 tweak 的 `VideoDiag` 行、
+  守护的 `videodiagd` 行、以及 launchd 关于 `com.chenlin8023.videodiagd` 的报错）。
 
 ## 排障
 
 | 现象 | 含义 | 下一步 |
 |---|---|---|
-| 目录里只有两个空的 `daemon-*.log` | launchd 接受了任务但进程没产出：exec 失败，或秒崩 | 设置 → 隐私与安全性 → 分析与改进 → 分析数据 搜 `videodiagd`；PC 跑 `pymobiledevice3 syslog live -m videodiagd` 看 launchd 报错 |
-| `daemon-stdout.log` 有内容但没有 `sampler.log` | 看 `[path]` 行：`writable=0` 的原因（mkdir failed / errno） | 把 `daemon-stdout.log` 全文取回分析 |
-| `sampler.log` 正常但没有 `combined-*.log` | 守护没找到任何容器日志：tweak 未注入相册/微信 | 确认微信注入开关；Filza 到 `/var/mobile/Containers/Data/Application/` 找含 `Library/Logs/VideoDiag.log` 的容器 |
-| 有 `combined-*.log` 但没有 `===== LOAD` | tweak 加载了但日志写入失败 | 容器 `Library/Logs` 目录权限 |
+| 目录里只有两个空的 `daemon-*.log`，没有 `install.log` | postinst 没跑到落盘那步 | 确认包真的装上了（Sileo 已安装列表搜 videodiag）；重新安装 |
+| 有 `install.log` 但 `daemon-stdout.log` 为空 | 看安装日志里 `launchctl print` 的 `program =` 与 `last exit code`：路径没带 jbroot = exec 失败 | 把 `install.log` 全文取回分析 |
+| `daemon-stdout.log` 有 `[path]` 但 `writable=0` | 守护在跑但找不到可写目录 | 看 `[path]` 行的失败原因（mkdir failed / errno） |
+| 有 `sampler.log` 没有 `[tweak] LOADED` | 注入层没进目标进程 | 相册是系统 App 默认注入；微信需 Bootstrap App List 开注入；注销后等 60s 心跳 |
+| 有 `[tweak] LOADED` 没有 `combined-*.log` | 聚合没找到容器日志 | 看 `[container]` 行的 UUID，到该容器看 `Library/Logs`、`Library/Caches`、`tmp` 三处 |
 
 ## 复发时照做的阶梯（零安装，配合本工具）
 
@@ -94,6 +101,10 @@ iPhone 15 Pro / iOS 17.2.1 / RootHide：用一段时间后相册视频播不了�
 
 ## 版本
 
+- 0.1.0+build.3：注入层自动建日志目录 + 三级落点兜底（Library/Logs → Caches → tmp）；
+  注入层经 Darwin 通知向守护报"已注入"/心跳（不依赖文件写入的证据链）；守护按容器元数据
+  识别宿主归属（`[container]` 行直接给出相册容器 UUID）；postinst 落盘 `install.log`。
 - 0.1.0+build.2：守护进程自描述（stdout 启动诊断 + 日志多目录镜像 + os_log）、deb 属主归一、
   移除 QQ 注入（QQ 有越狱屏蔽）、构建号写进二进制（日志头版本行）。
 - 0.1.0+build.1：首版。注入层六层（清单/溯源/捕获/探针/心跳/日志）+ root 采样守护。
+  实机问题：容器里默认没有 `Library/Logs` 目录导致 tweak 日志静默失败；守护日志去向不明。

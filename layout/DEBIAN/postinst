@@ -1,23 +1,58 @@
 #!/bin/sh
 # VideoDiag postinst（RootHide / roothide 原生包，iphoneos-arm64e）
+#
 # 参考 Apelin：维护脚本运行在 jbroot 语境（普通路径=jbroot 内文件）；
 # 真实文件系统（/var/mobile/...）要走 /rootfs 前缀；launchctl 的 plist 路径不带前缀。
+#
+# install.log：把本次安装时 launchd 对本任务的理解原样落盘到真实路径。
+# build.1 实机出现"日志目录只有两个空的 launchd 文件"而无从判读，
+# 此后这类现象先看这个文件：program 路径是否被正确前置、state、last exit code。
 
-REAL_VAR=""
+REAL_VAR="/var/mobile"
 [ -d /rootfs/var/mobile ] && REAL_VAR=/rootfs/var/mobile
-[ -z "$REAL_VAR" ] && [ -d /var/mobile ] && REAL_VAR=/var/mobile
 
-# 守护进程可执行位（构建期硬断言之外的兜底，硬规则 7）
-chmod 0755 /usr/libexec/videodiagd 2>/dev/null || true
-chmod 0755 /Library/MobileSubstrate/DynamicLibraries/VideoDiag.dylib 2>/dev/null || true
+LOGDIR="$REAL_VAR/Library/Logs/VideoDiag"
+mkdir -p "$LOGDIR" 2>/dev/null
+LOG="$LOGDIR/install.log"
 
-# 日志目录（真实文件系统，Filza 取数通道）
-mkdir -p "$REAL_VAR/Library/Logs/VideoDiag" 2>/dev/null || true
-chown 501:501 "$REAL_VAR/Library/Logs/VideoDiag" 2>/dev/null || true
-chmod 0755 "$REAL_VAR/Library/Logs/VideoDiag" 2>/dev/null || true
+{
+    echo "===== VideoDiag postinst $(date) ====="
+    echo "id: $(id 2>&1)"
+    echo "pwd -P: $(pwd -P 2>&1)"
+    if [ -d /rootfs ]; then echo "rootfs-present: yes"; else echo "rootfs-present: no"; fi
+    echo "REAL_VAR: $REAL_VAR"
+    echo "launchctl: $(command -v launchctl 2>&1)"
+} >> "$LOG" 2>&1
 
-# 装载 root 采样守护（先卸旧再装，保证改版后重启生效）
-launchctl bootout system/com.chenlin8023.videodiagd >/dev/null 2>&1 || true
-launchctl bootstrap system /Library/LaunchDaemons/com.chenlin8023.videodiagd.plist 2>&1 || true
+# 属主/权限显式归一（CI 已归一，这里兜底；硬规则 7：可执行位丢了加载器静默跳过）
+chown 0:0 /usr/libexec/videodiagd \
+          /Library/LaunchDaemons/com.chenlin8023.videodiagd.plist \
+          /Library/MobileSubstrate/DynamicLibraries/VideoDiag.dylib \
+          /Library/MobileSubstrate/DynamicLibraries/VideoDiag.plist 2>/dev/null
+chmod 0755 /usr/libexec/videodiagd 2>/dev/null
+chmod 0644 /Library/LaunchDaemons/com.chenlin8023.videodiagd.plist 2>/dev/null
+chmod 0755 /Library/MobileSubstrate/DynamicLibraries/VideoDiag.dylib 2>/dev/null
+chmod 0644 /Library/MobileSubstrate/DynamicLibraries/VideoDiag.plist 2>/dev/null
+chown 501:501 "$LOGDIR" 2>/dev/null
+chmod 0755 "$LOGDIR" 2>/dev/null
+
+{
+    echo "-- installed files --"
+    ls -l /usr/libexec/videodiagd \
+          /Library/LaunchDaemons/com.chenlin8023.videodiagd.plist \
+          /Library/MobileSubstrate/DynamicLibraries/VideoDiag.dylib \
+          /Library/MobileSubstrate/DynamicLibraries/VideoDiag.plist 2>&1
+    echo "-- launchctl bootout (errors expected on first install) --"
+    launchctl bootout system/com.chenlin8023.videodiagd 2>&1
+    echo "-- launchctl bootstrap --"
+    launchctl bootstrap system /Library/LaunchDaemons/com.chenlin8023.videodiagd.plist 2>&1
+    echo "bootstrap rc=$?"
+    sleep 3
+    echo "-- launchctl print system/com.chenlin8023.videodiagd --"
+    launchctl print system/com.chenlin8023.videodiagd 2>&1
+    echo "-- daemon-stdout.log so far --"
+    cat "$LOGDIR/daemon-stdout.log" 2>&1
+    echo "===== end ====="
+} >> "$LOG" 2>&1
 
 exit 0
