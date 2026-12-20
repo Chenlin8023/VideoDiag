@@ -73,15 +73,34 @@ jobs:
         run: |
           export THEOS="$HOME/theos"
           export PATH="$THEOS/bin:$PATH"
-          make package FINALPACKAGE=1 DEBUG=0 2>&1 | tee build.log
+          make package FINALPACKAGE=1 DEBUG=0 VD_BUILD="$VERSION" 2>&1 | tee build.log
 
       - name: Assert FAT slices in tweak dylib
         run: |
           set -euo pipefail
           DYLIB=$(find .theos/obj -name 'VideoDiag.dylib' | head -1)
           test -n "$DYLIB"
-          # 硬规则 3：相册是 arm64e 进程、微信/QQ 是 arm64 进程 → 双切片缺一不可
+          # 硬规则 3：相册是 arm64e 进程、微信是 arm64 进程 → 双切片缺一不可
           lipo -info "$DYLIB" | tee /dev/stderr | grep -q 'arm64 \+arm64e\|arm64e \+arm64'
+
+      - name: Normalize deb ownership to root:wheel
+        # theos dm.pl 在非 root 构建环境保留构建者属主（CI 上是 uid 501）；
+        # LaunchDaemon 的可执行文件/plist 属主不对是 launchd 可能拒跑的变量，统一归一。
+        run: |
+          set -euo pipefail
+          DEB=$(ls -1t packages/*.deb | head -1)
+          STAGE="$RUNNER_TEMP/vd-stage"
+          OUTDIR="$RUNNER_TEMP/vd-out"
+          rm -rf "$STAGE" "$OUTDIR" && mkdir -p "$STAGE" "$OUTDIR"
+          dpkg-deb -R "$DEB" "$STAGE"
+          chmod 755 "$STAGE/DEBIAN/postinst" "$STAGE/DEBIAN/prerm"
+          OUT="$OUTDIR/$(basename "$DEB")"
+          dpkg-deb --root-owner-group -b -Zxz "$STAGE" "$OUT"
+          dpkg-deb -c "$OUT"
+          BAD=$(dpkg-deb -c "$OUT" | awk '{print $2}' | grep -v '^root/root$' || true)
+          if [ -n "$BAD" ]; then echo "ownership not normalized: $BAD"; exit 1; fi
+          rm -f packages/*.deb && cp "$OUT" packages/
+          echo "normalized deb -> $(basename "$OUT")"
 
       - name: Upload deb
         uses: actions/upload-artifact@v4

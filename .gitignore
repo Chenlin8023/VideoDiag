@@ -2,6 +2,7 @@
 packages/
 obj/
 _syntaxcheck.log
+_ci-watch.log
 *.deb
 .build/
 *.ninja

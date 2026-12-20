@@ -7,11 +7,14 @@
 export ARCHS = arm64 arm64e
 export TARGET = iphone:clang:latest:16.0
 
+# 构建标识写进二进制：容器日志头/守护 stdout 都带版本行，实机证据要对得上产物
+VD_BUILD ?= local
+
 include $(THEOS)/makefiles/common.mk
 
 TWEAK_NAME = VideoDiag
 VideoDiag_FILES = VideoDiag.xm
-VideoDiag_CFLAGS = -fobjc-arc -Wno-deprecated-declarations -Wno-error
+VideoDiag_CFLAGS = -fobjc-arc -Wno-deprecated-declarations -Wno-error -DVD_BUILD='"$(VD_BUILD)"'
 VideoDiag_FRAMEWORKS = Foundation UIKit AVFoundation CoreMedia VideoToolbox Photos
 VideoDiag_INSTALL_PATH = /Library/MobileSubstrate/DynamicLibraries
 
@@ -19,7 +22,7 @@ include $(THEOS_MAKE_PATH)/tweak.mk
 
 TOOL_NAME = videodiagd
 videodiagd_FILES = videodiagd.c
-videodiagd_CFLAGS = -fblocks -Wno-error
+videodiagd_CFLAGS = -fblocks -Wno-error -DVD_BUILD='"$(VD_BUILD)"'
 videodiagd_FRAMEWORKS = CoreFoundation IOKit
 videodiagd_INSTALL_PATH = /usr/libexec
 

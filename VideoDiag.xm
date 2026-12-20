@@ -46,6 +46,12 @@ extern const CFStringRef kVTVideoDecoderSpecification_RequireHardwareAccelerated
 extern const CFStringRef kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder
     __attribute__((weak_import));
 
+#define VD_STR2(x) #x
+#define VD_STR(x) VD_STR2(x)
+#ifndef VD_BUILD
+#define VD_BUILD local
+#endif
+
 #define VD_LOG_PATH_REL @"Library/Logs/VideoDiag.log"
 #define VD_TRIGGER_REL  @"Library/Logs/VideoDiag.trigger"
 #define VD_PROBE_NAME   @"videodiag-probe.mp4"
@@ -864,8 +870,8 @@ static void vd_heartbeat_once(void) {
         }
 
         NSString *bid = [NSBundle mainBundle].bundleIdentifier ?: @"(none)";
-        vd_log(@"===== LOAD proc=%@ pid=%d bundle=%@ uptime=%.1fh =====",
-            NSProcessInfo.processInfo.processName, getpid(), bid, vd_uptime());
+        vd_log(@"===== LOAD VideoDiag build=%s proc=%@ pid=%d bundle=%@ uptime=%.1fh =====",
+            VD_STR(VD_BUILD), NSProcessInfo.processInfo.processName, getpid(), bid, vd_uptime());
 
         vd_collect_dyld();
         for (NSString *l in [vd_dyld_summary componentsSeparatedByString:@"\n"])

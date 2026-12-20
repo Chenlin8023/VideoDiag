@@ -5,12 +5,15 @@
 //   1. 每 30s 采样媒体相关进程：PID（跳变=崩溃重启）、fd 数、phys footprint；
 //   2. 每 300s 读 IOKit IOKitDiagnostics：硬件解码/编码 UserClient 实例数
 //      （AppleAVD=解码 kext，AppleAVE2=编码 kext；H11ANEIn 是 NPU，别混）；
-//   3. 每 30s 扫 CrashReporter：媒体守护进程/微信/QQ/JetsamEvent 新 .ips 即记事件；
-//   4. 每 300s 聚合三个宿主进程容器里的 VideoDiag.log 到统一目录（Filza 取数通道）；
+//   3. 每 30s 扫 CrashReporter：媒体守护进程/微信/JetsamEvent 新 .ips 即记事件；
+//   4. 每 300s 聚合宿主进程容器里的 VideoDiag.log 到统一目录（Filza 取数通道）；
 //   5. notify(com.chenlin8023.videodiag.snapshot) 或 trigger 文件 → 立即出快照。
 //
-//  路径：RootHide 下维护脚本/守护可能跑在 jbroot 映射语境里，
-//  /rootfs 前缀指向真实根——启动时探测，二选一。
+//  自描述（build.1 教训：RootHide 上"日志目录只有两个空的 launchd 文件"无从判读）：
+//   - 启动即向 stdout 打印 pid/uid/可执行路径/工作目录 + 三个候选基址的探测结果；
+//     launchd 把 stdout 落到 daemon-stdout.log，Filza 直接可读，不依赖任何路径假设；
+//   - 日志同时镜像到所有可写候选目录的 sampler.log + os_log（PC 侧 syslog live 兜底）；
+//   - 不调用任何 shell（jbroot 语境下 /bin/sh 未必可见）。
 // =============================================================================
 
 #include <stdio.h>
@@ -32,6 +35,8 @@
 #include <sys/resource.h>
 #include <dispatch/dispatch.h>
 #include <notify.h>
+#include <os/log.h>
+#include <mach-o/dyld.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <IOKit/IOKitKeys.h>
@@ -45,6 +50,12 @@ extern int proc_pid_rusage(int pid, int flavor, void *buffer);
 #define PROC_PIDLISTFDS 1
 #endif
 
+#define VD_STR2(x) #x
+#define VD_STR(x) VD_STR2(x)
+#ifndef VD_BUILD
+#define VD_BUILD local
+#endif
+
 #define VD_NOTIFY_NAME "com.chenlin8023.videodiag.snapshot"
 #define VD_SAMPLE_SEC  30
 #define VD_IOKIT_SEC   300
@@ -53,11 +64,19 @@ extern int proc_pid_rusage(int pid, int flavor, void *buffer);
 #define VD_ROTATE_BYTES (2 * 1024 * 1024)
 #define VD_ROTATE_KEEP  (1024 * 1024)
 #define VD_HIST        120
+#define VD_MAX_BASES   6
 
-static const char *g_mobile = "/var/mobile";
-static const char *g_logdir = "/var/mobile/Library/Logs/VideoDiag";
-static char g_logpath[512];
-static FILE *g_fp;
+struct basedir {
+    char base[420];      // 探测时用的基址字符串
+    char real[1024];     // realpath 结果（被映射过的路径在这里露出真身）
+    char logdir[640];    // <base>/Library/Logs/VideoDiag
+    int apps;            // <base>/Containers/Data/Application 下条目数
+    FILE *fp;            // sampler.log
+};
+
+static struct basedir g_bases[VD_MAX_BASES];
+static int g_nbase = 0;
+static char g_mobile[512] = "/var/mobile";   // 选定的真实基址（容器/CrashReporter 用）
 static pthread_mutex_t g_log_mutex = PTHREAD_MUTEX_INITIALIZER;
 static volatile int g_run = 1;
 
@@ -67,7 +86,7 @@ static const char *g_watch[] = {
     "photolibraryd", "mediaplaybackd", "videocodecd", "mediaparserd",
     "mediaserverd", "audiomxd", "coreaudiod", "audiod", "mediaremoted",
     "medialibraryd", "assetsd", "appstored", "mobileslideshow",
-    "MobileSlideShow", "WeChat", "QQ", "SpringBoard", "CallAudioService",
+    "MobileSlideShow", "WeChat", "SpringBoard", "CallAudioService",
     "CallAssistTool", "backboardd", "photoanalysisd", "mediaanalysisd",
     "containermanagerd", "extensiond"
 };
@@ -77,7 +96,7 @@ static const char *g_crash_interest[] = {
     "photolibraryd", "mediaplaybackd", "videocodecd", "mediaparserd",
     "mediaserverd", "audiomxd", "coreaudiod", "audiod", "mediaremoted",
     "medialibraryd", "assetsd", "appstored", "mobileslideshow",
-    "MobileSlideShow", "WeChat", "QQ", "JetsamEvent", "backboardd",
+    "MobileSlideShow", "WeChat", "JetsamEvent", "backboardd",
     "SpringBoard", "extensiond", "CallAudioService", "videodiagd"
 };
 #define NCINTEREST ((int)(sizeof(g_crash_interest) / sizeof(g_crash_interest[0])))
@@ -85,7 +104,7 @@ static const char *g_crash_interest[] = {
 struct sample { long ts; int pid; int fds; double fp_mb; };
 struct watched {
     const char *name;
-    int last_pid;
+    int last_pid;   // 0=从未见到  -1=已知不在  >0=上次见到的 pid
     int hist_n;
     struct sample hist[VD_HIST];
 };
@@ -108,34 +127,87 @@ static double vd_mono(void) {
     return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
 }
 
-static void vd_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-static void vd_log(const char *fmt, ...) {
-    char line[2048];
-    va_list a;
-    va_start(a, fmt);
-    vsnprintf(line, sizeof(line), fmt, a);
-    va_end(a);
+static int vd_mkdir_p(const char *path) {
+    char tmp[768];
+    snprintf(tmp, sizeof(tmp), "%s", path);
+    size_t len = strlen(tmp);
+    if (len == 0) return -1;
+    if (tmp[len - 1] == '/') tmp[len - 1] = 0;
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p != '/') continue;
+        *p = 0;
+        if (mkdir(tmp, 0755) != 0 && errno != EEXIST) { *p = '/'; return -1; }
+        *p = '/';
+    }
+    if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
+    return 0;
+}
 
-    pthread_mutex_lock(&g_log_mutex);
-    if (!g_fp) g_fp = fopen(g_logpath, "a");
-    if (g_fp) {
-        fseek(g_fp, 0, SEEK_END);
-        long sz = ftell(g_fp);
-        if (sz > VD_ROTATE_BYTES && sz > VD_ROTATE_KEEP) {
-            fseek(g_fp, sz - VD_ROTATE_KEEP, SEEK_SET);
+static int vd_count_dir(const char *path) {
+    DIR *d = opendir(path);
+    if (!d) return -1;
+    int n = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL)
+        if (e->d_name[0] != '.') n++;
+    closedir(d);
+    return n;
+}
+
+static void vd_open_logfile(struct basedir *b) {
+    char path[768];
+    snprintf(path, sizeof(path), "%s/sampler.log", b->logdir);
+    if (b->fp) { fclose(b->fp); b->fp = NULL; }
+    // 超限则裁剪留尾部
+    struct stat st;
+    if (stat(path, &st) == 0 && st.st_size > VD_ROTATE_BYTES) {
+        FILE *in = fopen(path, "rb");
+        if (in) {
+            fseek(in, st.st_size - VD_ROTATE_KEEP, SEEK_SET);
             char *buf = (char *)malloc((size_t)VD_ROTATE_KEEP);
-            size_t n = buf ? fread(buf, 1, (size_t)VD_ROTATE_KEEP, g_fp) : 0;
-            fclose(g_fp);
-            g_fp = fopen(g_logpath, "w");
-            if (g_fp && n) fwrite(buf, 1, n, g_fp);
+            size_t n = buf ? fread(buf, 1, (size_t)VD_ROTATE_KEEP, in) : 0;
+            fclose(in);
+            FILE *out = fopen(path, "w");
+            if (out) {
+                fputs("[rotate] trimmed to last 1MiB\n", out);
+                if (n) fwrite(buf, 1, n, out);
+                fclose(out);
+            }
             free(buf);
-            if (g_fp) fprintf(g_fp, "\n[rotate] trimmed to last %d bytes\n", VD_ROTATE_KEEP);
         }
-        fseek(g_fp, 0, SEEK_END);
-        fprintf(g_fp, "[%ld up=%.1f] %s\n", (long)time(NULL), vd_uptime(), line);
-        fflush(g_fp);
+    }
+    b->fp = fopen(path, "a");
+}
+
+static void vd_emit(const char *line) {
+    // stdout 只回显非高频行（[sample] 每 30s 约 20 行，全量回显会撑爆 launchd 日志）
+    if (strncmp(line, "[sample]", 8) != 0) { fputs(line, stdout); fputc('\n', stdout); fflush(stdout); }
+    os_log(OS_LOG_DEFAULT, "videodiagd %{public}s", line);
+    pthread_mutex_lock(&g_log_mutex);
+    for (int i = 0; i < g_nbase; i++) {
+        if (!g_bases[i].fp) vd_open_logfile(&g_bases[i]);
+        if (!g_bases[i].fp) continue;
+        fseek(g_bases[i].fp, 0, SEEK_END);
+        if (ftell(g_bases[i].fp) > VD_ROTATE_BYTES) {
+            vd_open_logfile(&g_bases[i]);   // 重开时执行裁剪
+            if (!g_bases[i].fp) continue;
+        }
+        fprintf(g_bases[i].fp, "%s\n", line);
+        fflush(g_bases[i].fp);
     }
     pthread_mutex_unlock(&g_log_mutex);
+}
+
+static void vd_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void vd_log(const char *fmt, ...) {
+    char body[2048];
+    va_list a;
+    va_start(a, fmt);
+    vsnprintf(body, sizeof(body), fmt, a);
+    va_end(a);
+    char line[2304];
+    snprintf(line, sizeof(line), "[%ld up=%.1f] %s", (long)time(NULL), vd_uptime(), body);
+    vd_emit(line);
 }
 
 static int vd_strcasestr(const char *h, const char *n) {
@@ -147,6 +219,59 @@ static int vd_strcasestr(const char *h, const char *n) {
         if (!n[i]) return 1;
     }
     return 0;
+}
+
+// ------------------------------------------------------------- 路径自描述
+
+static void vd_discover_paths(void) {
+    // 顺序即优先级：/private/var/mobile 是真实规范路径（前缀式映射可能只改写了 /var/mobile），
+    // /rootfs/var/mobile 是 RootHide 给 jbroot 语境留的真实根入口，最后才是裸 /var/mobile。
+    const char *cands[] = { "/private/var/mobile", "/rootfs/var/mobile", "/var/mobile", NULL };
+    for (int c = 0; cands[c]; c++) {
+        const char *base = cands[c];
+        struct stat st;
+        char real[1024];
+        real[0] = 0;
+        if (stat(base, &st) != 0 || !S_ISDIR(st.st_mode)) {
+            printf("[path] base=%s stat=FAIL errno=%d\n", base, errno);
+            continue;
+        }
+        if (!realpath(base, real)) snprintf(real, sizeof(real), "(realpath failed errno=%d)", errno);
+        char apps[640];
+        snprintf(apps, sizeof(apps), "%s/Containers/Data/Application", base);
+        int napps = vd_count_dir(apps);
+        char logdir[680];
+        snprintf(logdir, sizeof(logdir), "%s/Library/Logs/VideoDiag", base);
+        int mk = vd_mkdir_p(logdir);
+        char probe[800];
+        snprintf(probe, sizeof(probe), "%s/.write-probe", logdir);
+        errno = 0;
+        FILE *pf = fopen(probe, "w");
+        int werr = errno;
+        int wr = (pf != NULL);
+        if (pf) { fclose(pf); unlink(probe); }
+        printf("[path] base=%s realpath=%s appContainers=%d mkdir=%d writable=%d%s\n",
+            base, real, napps, mk, wr, wr ? "" : (mk ? " (mkdir failed)" : " (fopen errno)"));
+        if (!wr) { if (!wr) printf("[path]   write-probe errno=%d\n", werr); continue; }
+        int dup = 0;
+        for (int i = 0; i < g_nbase; i++)
+            if (strcmp(g_bases[i].real, real) == 0) dup = 1;
+        if (dup || g_nbase >= VD_MAX_BASES) continue;
+        struct basedir *b = &g_bases[g_nbase++];
+        snprintf(b->base, sizeof(b->base), "%s", base);
+        snprintf(b->real, sizeof(b->real), "%s", real);
+        snprintf(b->logdir, sizeof(b->logdir), "%s", logdir);
+        b->apps = napps;
+        b->fp = NULL;
+    }
+    const char *chosen = NULL;
+    for (int i = 0; i < g_nbase; i++)
+        if (g_bases[i].apps > 0) { chosen = g_bases[i].base; break; }
+    if (!chosen && g_nbase > 0) chosen = g_bases[0].base;
+    if (chosen) snprintf(g_mobile, sizeof(g_mobile), "%s", chosen);
+    printf("[path] chosen mobile base = %s (%d writable log dir(s))\n", g_mobile, g_nbase);
+    for (int i = 0; i < g_nbase; i++) printf("[path]   logdir[%d] = %s\n", i, g_bases[i].logdir);
+    fflush(stdout);
 }
 
 // ------------------------------------------------------------ 1) 进程采样
@@ -184,9 +309,11 @@ static void vd_sample_procs(void) {
             memset(&ru, 0, sizeof(ru));
             if (proc_pid_rusage(pid, RUSAGE_INFO_V4, (void *)&ru) == 0)
                 fp = (double)ru.ri_phys_footprint / 1048576.0;
-            if (ws->last_pid != 0 && ws->last_pid != pid)
+            if (ws->last_pid > 0 && ws->last_pid != pid)
                 vd_log("[RESTART] %s pid %d -> %d （崩溃重启或被杀，结合 CrashReporter 判读）",
                     ws->name, ws->last_pid, pid);
+            else if (ws->last_pid < 0)
+                vd_log("[sample] %s 出现 pid=%d（此前不在运行）", ws->name, pid);
             if (ws->last_pid != pid) ws->hist_n = 0;
             ws->last_pid = pid;
             struct sample *s = &ws->hist[ws->hist_n % VD_HIST];
@@ -198,10 +325,16 @@ static void vd_sample_procs(void) {
             vd_log("[sample] %-18s pid=%-6d fds=%-6d fp=%.0fMB", ws->name, pid, fds, fp);
         }
     }
-    for (int w = 0; w < NWATCH; w++)
-        if (!found[w] && g_w[w].last_pid != 0)
-            vd_log("[sample] %-18s pid=%d 消失（进程退出且未见重启）", g_w[w].name, g_w[w].last_pid);
     free(pids);
+    for (int w = 0; w < NWATCH; w++) {
+        struct watched *ws = &g_w[w];
+        if (found[w] || ws->last_pid < 0) continue;   // -1 = 已知不在，不刷屏
+        if (ws->last_pid > 0)
+            vd_log("[sample] %s pid=%d 消失（进程退出且本轮回采未见重启）", ws->name, ws->last_pid);
+        else
+            vd_log("[sample] %s not-running（观察名单内，当前不在运行）", ws->name);
+        ws->last_pid = -1;
+    }
 }
 
 // ------------------------------------------------------------ 2) IOKit 计数
@@ -232,6 +365,7 @@ static void vd_iokit_counts(void) {
         const void **vals = (const void **)malloc((size_t)n * sizeof(void *));
         if (keys && vals) {
             CFDictionaryGetKeysAndValues(classes, keys, vals);
+            int shown = 0;
             for (CFIndex i = 0; i < n; i++) {
                 char kb[128];
                 if (!CFStringGetCString((CFStringRef)keys[i], kb, sizeof(kb), kCFStringEncodingUTF8))
@@ -245,7 +379,9 @@ static void vd_iokit_counts(void) {
                 if (vals[i] && CFGetTypeID(vals[i]) == CFNumberGetTypeID())
                     CFNumberGetValue((CFNumberRef)vals[i], kCFNumberLongType, &cnt);
                 vd_log("[iokit] %-40s live=%ld", kb, cnt);
+                shown++;
             }
+            if (!shown) vd_log("[iokit] Classes=%ld，但无 AVD/AVE/Video/Codec/ANE 命中（类名可能不同，需换关键字）", (long)n);
         }
         free(keys);
         free(vals);
@@ -255,19 +391,24 @@ static void vd_iokit_counts(void) {
 
 // ------------------------------------------------------- 3) 崩溃报告监控
 
+static int vd_crash_fail_count = 0;
+
 static void vd_watch_crash(void) {
-    static char crashdir[512];
+    char crashdir[700];
     snprintf(crashdir, sizeof(crashdir), "%s/Library/Logs/CrashReporter", g_mobile);
     DIR *d = opendir(crashdir);
-    if (!d) { vd_log("[crash] opendir %s failed errno=%d（一次即可）", crashdir, errno); return; }
+    if (!d) {
+        if ((vd_crash_fail_count++ % 40) == 0)
+            vd_log("[crash] opendir %s failed errno=%d（每 40 次记一条）", crashdir, errno);
+        return;
+    }
     long newest = g_last_crash_scan;
     struct dirent *e;
     while ((e = readdir(d)) != NULL) {
         const char *nm = e->d_name;
         size_t len = strlen(nm);
         if (len < 5 || strcmp(nm + len - 4, ".ips") != 0) continue;
-        if (strcmp(nm, "Retired") == 0) continue;
-        char p[1024];
+        char p[1100];
         snprintf(p, sizeof(p), "%s/%s", crashdir, nm);
         struct stat st;
         if (stat(p, &st) != 0) continue;
@@ -276,8 +417,8 @@ static void vd_watch_crash(void) {
         for (int i = 0; i < NCINTEREST; i++)
             if (strncmp(nm, g_crash_interest[i], strlen(g_crash_interest[i])) == 0) { interesting = 1; break; }
         if (interesting)
-            vd_log("[crash] %s size=%ld mtime=%ld（详情：设置-分析数据 或 pymobiledevice3 crash pull）",
-                nm, (long)st.st_size, (long)st.st_mtime);
+            vd_log("[crash] %s size=%ld （详情：设置-隐私与安全性-分析数据，或 pymobiledevice3 crash pull）",
+                nm, (long)st.st_size);
         if ((long)st.st_mtime > newest) newest = (long)st.st_mtime;
     }
     closedir(d);
@@ -288,64 +429,62 @@ static void vd_watch_crash(void) {
 
 struct agg_off { char uuid[96]; long off; struct agg_off *next; };
 static struct agg_off *g_offsets;
+static int vd_agg_fail_count = 0;
 
-static void vd_offset_update(const char *uuid, long off) {
+static struct agg_off *vd_offset_slot(const char *uuid) {
     struct agg_off *o = g_offsets;
     while (o) {
-        if (strcmp(o->uuid, uuid) == 0) { o->off = off; return; }
-        o = o->next;
-    }
-}
-
-static long vd_offset_for(const char *uuid, int *fresh) {
-    struct agg_off *o = g_offsets;
-    while (o) {
-        if (strcmp(o->uuid, uuid) == 0) { *fresh = 0; return o->off; }
+        if (strcmp(o->uuid, uuid) == 0) return o;
         o = o->next;
     }
     o = (struct agg_off *)malloc(sizeof(struct agg_off));
+    if (!o) return NULL;
     snprintf(o->uuid, sizeof(o->uuid), "%s", uuid);
     o->off = 0;
     o->next = g_offsets;
     g_offsets = o;
-    *fresh = 1;
-    return 0;
+    return o;
 }
 
 static void vd_aggregate_logs(void) {
-    static char appsdir[512];
+    if (g_nbase == 0) return;
+    char appsdir[700];
     snprintf(appsdir, sizeof(appsdir), "%s/Containers/Data/Application", g_mobile);
     DIR *d = opendir(appsdir);
-    if (!d) { vd_log("[agg] opendir %s failed errno=%d（一次即可）", appsdir, errno); return; }
+    if (!d) {
+        if ((vd_agg_fail_count++ % 40) == 0)
+            vd_log("[agg] opendir %s failed errno=%d（每 40 次记一条）", appsdir, errno);
+        return;
+    }
     struct dirent *e;
     while ((e = readdir(d)) != NULL) {
         if (e->d_name[0] == '.') continue;
         char logp[1024];
         snprintf(logp, sizeof(logp), "%s/%s/Library/Logs/VideoDiag.log", appsdir, e->d_name);
         struct stat st;
-        if (stat(logp, &st) != 0 || st.st_size == 0) continue;
-        int fresh = 0;
-        long off = vd_offset_for(e->d_name, &fresh);
+        if (stat(logp, &st) != 0 || st.st_size == 0 || !S_ISREG(st.st_mode)) continue;
+        struct agg_off *slot = vd_offset_slot(e->d_name);
+        if (!slot) break;
+        long off = slot->off;
         if (st.st_size < off) {
-            vd_log("[agg] container %.8s… 日志被裁剪（rotate），重读全量", e->d_name);
+            vd_log("[agg] container %.8s 日志被裁剪（rotate），重读全量", e->d_name);
             off = 0;
         }
         if (st.st_size == off) continue;
         FILE *src = fopen(logp, "rb");
         if (!src) continue;
-        char outp[1024];
-        snprintf(outp, sizeof(outp), "%s/combined-%.8s.log", g_logdir, e->d_name);
+        char outp[800];
+        snprintf(outp, sizeof(outp), "%s/combined-%.8s.log", g_bases[0].logdir, e->d_name);
         FILE *dst = fopen(outp, "a");
         if (!dst) { fclose(src); continue; }
-        if (fresh) {
+        if (off == 0) {
             char first[512];
             first[0] = 0;
             if (fgets(first, sizeof(first), src)) {
-                fprintf(dst, "[agg-head] container=%.8s first-line: %s", e->d_name, first);
-                off = (long)ftell(src); // 头行已复制，避免重复
+                fprintf(dst, "[agg-head] container=%.8s first-line: %s\n", e->d_name,
+                    strtok(first, "\n") ?: "");
+                vd_log("[agg] container %.8s 新发现 → %s", e->d_name, outp);
             }
-            vd_log("[agg] container %.8s… 新发现，归属行已写入 combined-%.8s.log",
-                e->d_name, e->d_name);
         }
         fseek(src, off, SEEK_SET);
         char buf[65536];
@@ -355,8 +494,7 @@ static void vd_aggregate_logs(void) {
             fwrite(buf, 1, rn, dst);
             copied += (long)rn;
         }
-        long newoff = off + copied;
-        vd_offset_update(e->d_name, newoff);
+        slot->off = off + copied;
         fclose(dst);
         fclose(src);
     }
@@ -365,16 +503,26 @@ static void vd_aggregate_logs(void) {
 
 // ------------------------------------------------------------- 5) 快照
 
+struct ips_ent { char name[160]; long mtime; long size; };
+
+static int vd_ips_cmp(const void *a, const void *b) {
+    const struct ips_ent *x = (const struct ips_ent *)a;
+    const struct ips_ent *y = (const struct ips_ent *)b;
+    return (y->mtime > x->mtime) - (y->mtime < x->mtime);
+}
+
 static void vd_snapshot(const char *why) {
-    char path[640];
-    snprintf(path, sizeof(path), "%s/snapshot-%ld.txt", g_logdir, (long)time(NULL));
+    if (g_nbase == 0) { printf("[snapshot] skipped: no writable log dir (%s)\n", why); fflush(stdout); return; }
+    char path[800];
+    snprintf(path, sizeof(path), "%s/snapshot-%ld.txt", g_bases[0].logdir, (long)time(NULL));
     FILE *f = fopen(path, "w");
-    if (!f) { vd_log("[snapshot] open %s failed errno=%d", path, errno); return; }
-    fprintf(f, "VideoDiag snapshot @ %ld (%s)\nuptime=%.1f\n\n== 进程采样（含近 %d 条历史） ==\n",
-        (long)time(NULL), why, vd_uptime(), VD_HIST);
+    if (!f) { vd_log("[snapshot] open failed errno=%d (%s)", errno, why); return; }
+    fprintf(f, "VideoDiag snapshot build=" VD_STR(VD_BUILD) " @ %ld (%s)\nuptime=%.1fs\nmobile=%s\n\n",
+        (long)time(NULL), why, vd_uptime(), g_mobile);
+    fprintf(f, "== 进程采样（含近 %d 条历史） ==\n", VD_HIST);
     for (int w = 0; w < NWATCH; w++) {
         struct watched *ws = &g_w[w];
-        if (!ws->last_pid && !ws->hist_n) continue;
+        if (ws->hist_n == 0) continue;
         fprintf(f, "%-18s last_pid=%d hist_n=%d\n", ws->name, ws->last_pid, ws->hist_n);
         int start = ws->hist_n > VD_HIST ? ws->hist_n - VD_HIST : 0;
         for (int i = start; i < ws->hist_n; i++) {
@@ -382,24 +530,47 @@ static void vd_snapshot(const char *why) {
             fprintf(f, "  [%ld] pid=%d fds=%d fp=%.0fMB\n", s->ts, s->pid, s->fds, s->fp_mb);
         }
     }
-    fprintf(f, "\n== IOKit 媒体类实例数 ==\n");
-    // 借 vd_log 落一份到 sampler.log，同时抓到快照里太复杂就直接再调一次
-    vd_iokit_counts();
-    fprintf(f, "（本轮 IOKit 行已写入 sampler.log，见 [iokit] 条目）\n");
-    fprintf(f, "\n== 最近崩溃报告（mtime 倒序 30 条） ==\n");
-    char cmd[1024];
-    snprintf(cmd, sizeof(cmd), "ls -t %s/Library/Logs/CrashReporter/*.ips 2>/dev/null | head -30", g_mobile);
-    FILE *p = popen(cmd, "r");
-    if (p) {
-        char line[512];
-        while (fgets(line, sizeof(line), p)) fputs(line, f);
-        pclose(p);
+    fclose(f);
+    vd_log("[snapshot] %s (%s)", path, why);
+    vd_iokit_counts();   // 结果进 sampler.log / stdout 的 [iokit] 行
+
+    // 最近崩溃报告（mtime 倒序 30 条），纯 C 遍历，不依赖 shell
+    FILE *g = fopen(path, "a");
+    if (!g) return;
+    fprintf(g, "\n== 最近崩溃报告（mtime 倒序 30 条） ==\n");
+    char crashdir[700];
+    snprintf(crashdir, sizeof(crashdir), "%s/Library/Logs/CrashReporter", g_mobile);
+    DIR *d = opendir(crashdir);
+    if (d) {
+        int cap = 4096, n = 0;
+        struct ips_ent *arr = (struct ips_ent *)malloc((size_t)cap * sizeof(struct ips_ent));
+        struct dirent *e;
+        while (arr && n < cap && (e = readdir(d)) != NULL) {
+            size_t len = strlen(e->d_name);
+            if (len < 5 || strcmp(e->d_name + len - 4, ".ips") != 0) continue;
+            char p[1100];
+            snprintf(p, sizeof(p), "%s/%s", crashdir, e->d_name);
+            struct stat st;
+            if (stat(p, &st) != 0) continue;
+            snprintf(arr[n].name, sizeof(arr[n].name), "%s", e->d_name);
+            arr[n].mtime = (long)st.st_mtime;
+            arr[n].size = (long)st.st_size;
+            n++;
+        }
+        closedir(d);
+        if (arr) {
+            qsort(arr, (size_t)n, sizeof(struct ips_ent), vd_ips_cmp);
+            for (int i = 0; i < n && i < 30; i++)
+                fprintf(g, "  %ld  %8ld  %s\n", arr[i].mtime, arr[i].size, arr[i].name);
+            free(arr);
+        }
+    } else {
+        fprintf(g, "  (opendir %s failed errno=%d)\n", crashdir, errno);
     }
     struct statfs sfs;
     if (statfs(g_mobile, &sfs) == 0)
-        fprintf(f, "\ndisk free=%.1fGB\n", (double)sfs.f_bavail * (double)sfs.f_bsize / 1073741824.0);
-    fclose(f);
-    vd_log("[snapshot] %s (%s)", path, why);
+        fprintf(g, "\ndisk free=%.1fGB\n", (double)sfs.f_bavail * (double)sfs.f_bsize / 1073741824.0);
+    fclose(g);
 }
 
 // ------------------------------------------------------------------- main
@@ -407,27 +578,36 @@ static void vd_snapshot(const char *why) {
 static void vd_on_term(int sig) { (void)sig; g_run = 0; }
 
 int main(int argc, char **argv) {
-    (void)argc; (void)argv;
+    (void)argc;
+    setvbuf(stdout, NULL, _IONBF, 0);
+    setvbuf(stderr, NULL, _IONBF, 0);
     signal(SIGTERM, vd_on_term);
     signal(SIGINT, vd_on_term);
     signal(SIGPIPE, SIG_IGN);
 
-    // 真实根探测：jbroot 映射语境里 /rootfs 指向真实根
-    struct stat st;
-    if (stat("/rootfs/var/mobile", &st) == 0 && S_ISDIR(st.st_mode)) {
-        g_mobile = "/rootfs/var/mobile";
+    // 第一时间自报身份：这段只依赖 printf，任何后续步骤出问题都能从这里判读
+    char exe[1024];
+    uint32_t exelen = sizeof(exe);
+    int exeok = (_NSGetExecutablePath(exe, &exelen) == 0);
+    char cwd[1024];
+    cwd[0] = 0;
+    if (!getcwd(cwd, sizeof(cwd))) snprintf(cwd, sizeof(cwd), "(getcwd failed errno=%d)", errno);
+    printf("videodiagd build=" VD_STR(VD_BUILD) " start pid=%d ppid=%d uid=%d euid=%d\n",
+        getpid(), getppid(), getuid(), geteuid());
+    printf("argv0=%s exe=%s\n", argv[0] ? argv[0] : "(null)", exeok ? exe : "(unknown)");
+    printf("cwd=%s uptime=%.1fs\n", cwd, vd_uptime());
+
+    vd_discover_paths();
+    if (g_nbase == 0) {
+        printf("videodiagd FATAL: 没有任何可写日志目录，后续只写 stdout/os_log\n");
     }
-    static char logdirbuf[512];
-    snprintf(logdirbuf, sizeof(logdirbuf), "%s/Library/Logs/VideoDiag", g_mobile);
-    g_logdir = logdirbuf;
+    for (int i = 0; i < g_nbase; i++) {
+        chmod(g_bases[i].logdir, 0755);
+        chown(g_bases[i].logdir, 501, 501);
+    }
 
-    mkdir(g_logdir, 0755);
-    chown(g_logdir, 501, 501);
-    chmod(g_logdir, 0755);
-    snprintf(g_logpath, sizeof(g_logpath), "%s/sampler.log", g_logdir);
-
-    vd_log("===== videodiagd hello pid=%d mobile_root=%s uptime=%.1f =====",
-        getpid(), g_mobile, vd_uptime());
+    vd_log("===== videodiagd hello build=" VD_STR(VD_BUILD) " pid=%d mobile=%s =====",
+        getpid(), g_mobile);
     vd_log("watch list: %d names, sample=%ds iokit=%ds crash=%ds agg=%ds",
         NWATCH, VD_SAMPLE_SEC, VD_IOKIT_SEC, VD_CRASH_SEC, VD_AGG_SEC);
 
@@ -443,18 +623,23 @@ int main(int argc, char **argv) {
 
     double t0 = vd_mono();
     double next_iokit = t0 + 5, next_agg = t0 + 10, now;
+    int loop = 0;
     while (g_run) {
         vd_sample_procs();
         vd_watch_crash();
         now = vd_mono();
         if (now >= next_iokit) { vd_iokit_counts(); next_iokit = now + VD_IOKIT_SEC; }
         if (now >= next_agg)   { vd_aggregate_logs(); next_agg = now + VD_AGG_SEC; }
-        char trig[512];
-        snprintf(trig, sizeof(trig), "%s/trigger", g_logdir);
-        if (access(trig, F_OK) == 0) {
-            unlink(trig);
-            vd_snapshot("trigger-file");
+        for (int i = 0; i < g_nbase; i++) {
+            char trig[800];
+            snprintf(trig, sizeof(trig), "%s/trigger", g_bases[i].logdir);
+            if (access(trig, F_OK) == 0) {
+                unlink(trig);
+                vd_snapshot("trigger-file");
+            }
         }
+        if (++loop % 120 == 0)   // 约每小时一条心跳，证明守护仍在
+            vd_log("[beat] alive loops=%d bases=%d", loop, g_nbase);
         for (int i = 0; i < VD_SAMPLE_SEC && g_run; i++) sleep(1);
     }
     vd_log("videodiagd exit");
