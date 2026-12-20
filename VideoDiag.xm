@@ -368,11 +368,15 @@ static void vd_collect_prologues(void) {
     for (size_t i = 0; i < sizeof(fns) / sizeof(fns[0]); i++) {
         void *h = dlsym(RTLD_DEFAULT, fns[i]);
         if (!h) { [o appendFormat:@"  %-40s sym-miss\n", fns[i]]; continue; }
-        uint32_t insn = *(volatile uint32_t *)h;
+        // arm64e 上 dlsym 返回带 PAC 签名的指针，直接解引用 = EXC_BAD_ACCESS
+        // （build.7 实机相册闪退根因：MobileSlideShow-2026-12-20-232243.ips，
+        //   崩在启动 15s 采集块的 ldr [x0]，x0 即签名指针原值 0x6f118001b9194be8）
+        uintptr_t a = vd_strip_pac((uintptr_t)h);
+        uint32_t insn = *(volatile uint32_t *)a;
         const char *tag = "";
         if ((insn & 0xFC000000) == 0x14000000) tag = "  ** B-HOOK **";
         else if ((insn & 0xFC000000) == 0x94000000) tag = "  ** BL-HOOK **";
-        [o appendFormat:@"  %-40s %p insn=%08x%s\n", fns[i], h, insn, tag];
+        [o appendFormat:@"  %-40s %p insn=%08x%s\n", fns[i], (void *)a, insn, tag];
     }
     vd_prologue_summary = o;
 }

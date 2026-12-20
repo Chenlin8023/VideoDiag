@@ -115,6 +115,11 @@ iPhone 15 Pro / iOS 17.2.1 / RootHide：用一段时间后相册视频播不了�
 
 ## 版本
 
+- 0.1.0+build.8：修 build.7 实机相册闪退——`vd_collect_prologues` 里 `dlsym` 的返回值在
+  arm64e 上带 PAC 签名，未剥签直接读首条指令（`MobileSlideShow-2026-12-20-232243.ips`：
+  崩在启动 15s 采集块的 `ldr [x0]`，x0 即签名指针 0x6f118001b9194be8）。现在与
+  `vd_collect_imp` 一样过 `vd_strip_pac`（该路径在 build.7 实机已无崩溃，证明剥签写法有效）。
+  build.7 同时证实：substrate 链接修复生效，注入层已能进入相册。
 - 0.1.0+build.7：**注入层首次可加载**。build.5 实机 sampler.log 证实：守护在跑，相册
   20:27→22:42 运行了 2 小时 14 分，注入层零上报——根因是 dylib 用了 theos 默认 substrate 链接，
   依赖写成绝对路径 `/Frameworks/CydiaSubstrate.framework/CydiaSubstrate`（设备上不存在，dyld 拒载）。
