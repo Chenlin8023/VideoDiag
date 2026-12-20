@@ -107,7 +107,14 @@ iPhone 15 Pro / iOS 17.2.1 / RootHide：用一段时间后相册视频播不了�
 
 ## 版本
 
-- 0.1.0+build.4：守护进程签免沙盒 entitlements（`no-sandbox`/`platform-application`/两项 storage）。
+- 0.1.0+build.6：诊断通道可读性修复。build.5 实机：守护进程已在运行（stdout 在增长）但
+  `daemon-stdout.log` 无法被 Filza 分享/保存（launchd 以更严权限创建并持有），而它正是
+  `[path]` 路径诊断的所在。现在：守护进程启动即 `fchmod/fchown` 放开 stdout/stderr 文件、
+  自己创建的日志文件显式 0644+属主 mobile、全部启动诊断与 `[path]` 行同时写入 os_log
+  （PC 侧 `pymobiledevice3 syslog live -m ideoDiag` 可读）、postinst 安装后 chmod 两个
+  launchd 文件并把目录 `ls -l` 记入 `install.log`；修正 `[sample]` 行的 stdout 抑制判断
+  （原先因行首是时间戳而全部回显）。
+- 0.1.0+build.5：CI 换 Apple Silicon runner（Intel + Homebrew 已不可用，build.4 因此失败）。
   RootHide 官方文档：jbroot 二进制默认带沙盒运行——这解释了 build.1"无崩溃、无日志、空 stderr"。
 - 0.1.0+build.3：注入层自动建日志目录 + 三级落点兜底（Library/Logs → Caches → tmp）；
   注入层经 Darwin 通知向守护报"已注入"/心跳（不依赖文件写入的证据链）；守护按容器元数据

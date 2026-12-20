@@ -156,6 +156,8 @@ static int vd_count_dir(const char *path) {
     return n;
 }
 
+static int vd_body_has_tag(const char *line, const char *tag);   // 定义在路径自描述一节之前
+
 static void vd_open_logfile(struct basedir *b) {
     char path[768];
     snprintf(path, sizeof(path), "%s/sampler.log", b->logdir);
@@ -179,11 +181,12 @@ static void vd_open_logfile(struct basedir *b) {
         }
     }
     b->fp = fopen(path, "a");
+    if (b->fp) { chmod(path, 0644); chown(path, 501, 501); }   // Filza 可读可取
 }
 
 static void vd_emit(const char *line) {
-    // stdout 只回显非高频行（[sample] 每 30s 约 20 行，全量回显会撑爆 launchd 日志）
-    if (strncmp(line, "[sample]", 8) != 0) { fputs(line, stdout); fputc('\n', stdout); fflush(stdout); }
+    // stdout 只回显非高频行（[sample] 每 30s 约 15 行；行首是 "[ts up=..]"，要看行体）
+    if (!vd_body_has_tag(line, "[sample]")) { fputs(line, stdout); fputc('\n', stdout); fflush(stdout); }
     os_log(OS_LOG_DEFAULT, "videodiagd %{public}s", line);
     pthread_mutex_lock(&g_log_mutex);
     for (int i = 0; i < g_nbase; i++) {
@@ -223,6 +226,30 @@ static int vd_strcasestr(const char *h, const char *n) {
     return 0;
 }
 
+// 启动诊断行：stdout + os_log 双写。build.5 实机教训：launchd 建的 daemon-stdout.log
+// 普通用户读不出（Filza 分享/保存都失败），只走 stdout 的诊断等于没有——必须同时进 os_log。
+static void vd_diag(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void vd_diag(const char *fmt, ...) {
+    char buf[2048];
+    va_list a;
+    va_start(a, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, a);
+    va_end(a);
+    fputs(buf, stdout);
+    fputc('\n', stdout);
+    fflush(stdout);
+    os_log(OS_LOG_DEFAULT, "videodiagd %{public}s", buf);
+}
+
+// 行体（跳过开头的 "[ts up=..]"）是否以 tag 开头
+static int vd_body_has_tag(const char *line, const char *tag) {
+    const char *p = strchr(line, ']');
+    if (!p) return 0;
+    p++;
+    while (*p == ' ') p++;
+    return strncmp(p, tag, strlen(tag)) == 0;
+}
+
 // ------------------------------------------------------------- 路径自描述
 
 static void vd_discover_paths(void) {
@@ -235,16 +262,18 @@ static void vd_discover_paths(void) {
         char real[1024];
         real[0] = 0;
         if (stat(base, &st) != 0 || !S_ISDIR(st.st_mode)) {
-            printf("[path] base=%s stat=FAIL errno=%d\n", base, errno);
+            vd_diag("[path] base=%s stat=FAIL errno=%d", base, errno);
             continue;
         }
         if (!realpath(base, real)) snprintf(real, sizeof(real), "(realpath failed errno=%d)", errno);
         char apps[640];
         snprintf(apps, sizeof(apps), "%s/Containers/Data/Application", base);
         int napps = vd_count_dir(apps);
+        int apps_err = (napps < 0) ? errno : 0;
         char logdir[680];
         snprintf(logdir, sizeof(logdir), "%s/Library/Logs/VideoDiag", base);
         int mk = vd_mkdir_p(logdir);
+        int mk_err = (mk != 0) ? errno : 0;
         char probe[800];
         snprintf(probe, sizeof(probe), "%s/.write-probe", logdir);
         errno = 0;
@@ -252,9 +281,10 @@ static void vd_discover_paths(void) {
         int werr = errno;
         int wr = (pf != NULL);
         if (pf) { fclose(pf); unlink(probe); }
-        printf("[path] base=%s realpath=%s appContainers=%d mkdir=%d writable=%d%s\n",
-            base, real, napps, mk, wr, wr ? "" : (mk ? " (mkdir failed)" : " (fopen errno)"));
-        if (!wr) { if (!wr) printf("[path]   write-probe errno=%d\n", werr); continue; }
+        // errno 释义：1=EPERM（沙盒拒绝的典型值）13=EACCES 2=ENOENT 30=EROFS
+        vd_diag("[path] base=%s realpath=%s appContainers=%d(errno=%d) mkdir=%d(errno=%d) writable=%d(errno=%d)",
+            base, real, napps, apps_err, mk, mk_err, wr, werr);
+        if (!wr) continue;
         int dup = 0;
         for (int i = 0; i < g_nbase; i++)
             if (strcmp(g_bases[i].real, real) == 0) dup = 1;
@@ -271,8 +301,8 @@ static void vd_discover_paths(void) {
         if (g_bases[i].apps > 0) { chosen = g_bases[i].base; break; }
     if (!chosen && g_nbase > 0) chosen = g_bases[0].base;
     if (chosen) snprintf(g_mobile, sizeof(g_mobile), "%s", chosen);
-    printf("[path] chosen mobile base = %s (%d writable log dir(s))\n", g_mobile, g_nbase);
-    for (int i = 0; i < g_nbase; i++) printf("[path]   logdir[%d] = %s\n", i, g_bases[i].logdir);
+    vd_diag("[path] chosen mobile base = %s (%d writable log dir(s))", g_mobile, g_nbase);
+    for (int i = 0; i < g_nbase; i++) vd_diag("[path]   logdir[%d] = %s", i, g_bases[i].logdir);
     fflush(stdout);
 }
 
@@ -589,7 +619,7 @@ static int vd_ips_cmp(const void *a, const void *b) {
 }
 
 static void vd_snapshot(const char *why) {
-    if (g_nbase == 0) { printf("[snapshot] skipped: no writable log dir (%s)\n", why); fflush(stdout); return; }
+    if (g_nbase == 0) { vd_diag("[snapshot] skipped: no writable log dir (%s)", why); return; }
     char path[800];
     snprintf(path, sizeof(path), "%s/snapshot-%ld.txt", g_bases[0].logdir, (long)time(NULL));
     FILE *f = fopen(path, "w");
@@ -658,25 +688,37 @@ int main(int argc, char **argv) {
     (void)argc;
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
+    umask(022);   // 自己建的日志文件 0644（launchd 的 umask 可能是 077）
+    // launchd 建的 daemon-std*.log 普通用户读不出（build.5 实机：Filza 分享/保存都失败）→ 立刻放开
+    (void)fchmod(1, 0644);
+    (void)fchown(1, 501, 501);
+    (void)fchmod(2, 0644);
+    (void)fchown(2, 501, 501);
     signal(SIGTERM, vd_on_term);
     signal(SIGINT, vd_on_term);
     signal(SIGPIPE, SIG_IGN);
 
-    // 第一时间自报身份：这段只依赖 printf，任何后续步骤出问题都能从这里判读
+    // 第一时间自报身份：stdout + os_log 双写，任何后续步骤出问题都能从这里判读
     char exe[1024];
     uint32_t exelen = sizeof(exe);
     int exeok = (_NSGetExecutablePath(exe, &exelen) == 0);
     char cwd[1024];
     cwd[0] = 0;
     if (!getcwd(cwd, sizeof(cwd))) snprintf(cwd, sizeof(cwd), "(getcwd failed errno=%d)", errno);
-    printf("videodiagd build=" VD_STR(VD_BUILD) " start pid=%d ppid=%d uid=%d euid=%d\n",
+    vd_diag("videodiagd build=" VD_STR(VD_BUILD) " start pid=%d ppid=%d uid=%d euid=%d",
         getpid(), getppid(), getuid(), geteuid());
-    printf("argv0=%s exe=%s\n", argv[0] ? argv[0] : "(null)", exeok ? exe : "(unknown)");
-    printf("cwd=%s uptime=%.1fs\n", cwd, vd_uptime());
+    vd_diag("argv0=%s exe=%s", argv[0] ? argv[0] : "(null)", exeok ? exe : "(unknown)");
+    vd_diag("cwd=%s uptime=%.1fs", cwd, vd_uptime());
+    // 运行语境线索：是否被注入 libroothide、是否在 jbroot 语境
+    const char *envs[] = { "DYLD_INSERT_LIBRARIES", "JBROOT", "HOME", "CFFIXED_USER_HOME", "PATH", NULL };
+    for (int i = 0; envs[i]; i++) {
+        const char *v = getenv(envs[i]);
+        vd_diag("[env] %s=%s", envs[i], v ? v : "(unset)");
+    }
 
     vd_discover_paths();
     if (g_nbase == 0) {
-        printf("videodiagd FATAL: 没有任何可写日志目录，后续只写 stdout/os_log\n");
+        vd_diag("videodiagd FATAL: 没有任何可写日志目录，后续只写 stdout/os_log");
     }
     for (int i = 0; i < g_nbase; i++) {
         chmod(g_bases[i].logdir, 0755);

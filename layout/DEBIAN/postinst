@@ -47,7 +47,11 @@ chmod 0755 "$LOGDIR" 2>/dev/null
     echo "-- launchctl bootstrap --"
     launchctl bootstrap system /Library/LaunchDaemons/com.chenlin8023.videodiagd.plist 2>&1
     echo "bootstrap rc=$?"
-    sleep 3
+    sleep 4
+    # launchd 建的 daemon-std*.log 普通用户读不出（build.5 实机：Filza 分享/保存都失败）
+    chmod 0644 "$LOGDIR/daemon-stdout.log" "$LOGDIR/daemon-stderr.log" 2>/dev/null
+    chown 501:501 "$LOGDIR/daemon-stdout.log" "$LOGDIR/daemon-stderr.log" 2>/dev/null
+    ls -l "$LOGDIR" >> "$LOG" 2>&1
     echo "-- launchctl print system/com.chenlin8023.videodiagd --"
     launchctl print system/com.chenlin8023.videodiagd 2>&1
     echo "-- daemon-stdout.log so far --"
