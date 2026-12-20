@@ -99,6 +99,13 @@ jobs:
           dpkg-deb -c "$OUT"
           BAD=$(dpkg-deb -c "$OUT" | awk '{print $2}' | grep -v '^root/root$' || true)
           if [ -n "$BAD" ]; then echo "ownership not normalized: $BAD"; exit 1; fi
+          # RootHide：守护进程必须带免沙盒 entitlements（否则在 jbroot 沙盒里静默失败）
+          echo "--- videodiagd entitlements ---"
+          ldid -e "$STAGE/usr/libexec/videodiagd"
+          ldid -e "$STAGE/usr/libexec/videodiagd" | grep -q 'com.apple.private.security.no-sandbox' \
+            || { echo "videodiagd is missing no-sandbox entitlement"; exit 1; }
+          ldid -e "$STAGE/usr/libexec/videodiagd" | grep -q 'platform-application' \
+            || { echo "videodiagd is missing platform-application entitlement"; exit 1; }
           rm -f packages/*.deb && cp "$OUT" packages/
           echo "normalized deb -> $(basename "$OUT")"
 

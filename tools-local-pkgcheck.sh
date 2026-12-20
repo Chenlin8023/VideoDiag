@@ -22,4 +22,6 @@ if [ -n "$DEB" ]; then
   ls -l /tmp/vdcheck/DEBIAN/postinst /tmp/vdcheck/DEBIAN/prerm
   echo "--- postinst CRLF check (expect no CR) ---"
   head -1 /tmp/vdcheck/DEBIAN/postinst | od -c | head -2
+  echo "--- videodiagd entitlements (must contain no-sandbox + platform-application) ---"
+  "$TC19/ldid" -e /tmp/vdcheck/usr/libexec/videodiagd 2>&1 | head -20
 fi

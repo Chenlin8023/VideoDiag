@@ -24,6 +24,9 @@ TOOL_NAME = videodiagd
 videodiagd_FILES = videodiagd.c
 videodiagd_CFLAGS = -fblocks -Wno-error -DVD_BUILD='"$(VD_BUILD)"'
 videodiagd_FRAMEWORKS = CoreFoundation IOKit
+# RootHide：jbroot 二进制默认带沙盒运行，守护进程必须签免沙盒 entitlements 才能写
+# /var/mobile 与读其他进程信息（RootHide Developer/entitlements.md）
+videodiagd_CODESIGN_FLAGS = -S$(THEOS_PROJECT_DIR)/videodiagd.entitlements
 videodiagd_INSTALL_PATH = /usr/libexec
 
 include $(THEOS_MAKE_PATH)/tool.mk

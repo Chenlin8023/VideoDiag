@@ -94,13 +94,21 @@ iPhone 15 Pro / iOS 17.2.1 / RootHide：用一段时间后相册视频播不了�
 
 - **正式构建一律走仓库 CI**（含自有 ObjC 类与捕获块 → 硬规则 8，Apple 工具链）：
   push 即 `build-deb`，产物在 Actions artifact（`VideoDiag-<版本>`）。
-  CI 三道闸：FAT 双切片断言、维护脚本执行位+LF、**deb 属主归一 root:wheel**
-  （theos `dm.pl` 在非 root 构建环境保留构建者 uid，LaunchDaemon 文件属主不对是 launchd 拒跑的变量）。
+  CI 四道闸：FAT 双切片断言、维护脚本执行位+LF、**deb 属主归一 root:wheel**
+  （theos `dm.pl` 在非 root 构建环境保留构建者 uid）、**守护进程 entitlements 断言**
+  （`no-sandbox` + `platform-application`）。
+- **守护进程必须签免沙盒 entitlements**（`videodiagd.entitlements`）。RootHide 官方文档
+  [entitlements.md](https://github.com/RootHide/Developer/blob/main/entitlements.md) 原文：
+  *"all binaries of jailbreak are sandboxed (containerized) by default"* —— 裸签的 jbroot
+  LaunchDaemon 会在沙盒里运行，写不了 `/var/mobile`、读不了其他进程，且**不崩不报错**。
+  这是本工作区第一个 CI 构建的 root LaunchDaemon，此前所有项目都是注入 dylib，没踩过。
 - 本地只做语法自检：`wsl -d Ubuntu-22.04 -- bash /mnt/d/WorkBudy/iOS-Tweaks/VideoDiag/build.sh`
   （clang19 只编不装，产物禁止装机）。打包结构验证：`tools-local-pkgcheck.sh`。
 
 ## 版本
 
+- 0.1.0+build.4：守护进程签免沙盒 entitlements（`no-sandbox`/`platform-application`/两项 storage）。
+  RootHide 官方文档：jbroot 二进制默认带沙盒运行——这解释了 build.1"无崩溃、无日志、空 stderr"。
 - 0.1.0+build.3：注入层自动建日志目录 + 三级落点兜底（Library/Logs → Caches → tmp）；
   注入层经 Darwin 通知向守护报"已注入"/心跳（不依赖文件写入的证据链）；守护按容器元数据
   识别宿主归属（`[container]` 行直接给出相册容器 UUID）；postinst 落盘 `install.log`。
