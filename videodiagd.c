@@ -121,6 +121,7 @@ struct watched {
     struct sample hist[VD_HIST];
 };
 static struct watched g_w[NWATCH];
+static int g_dup_logged[NWATCH];   // 同名多实例提示（每个观察名只记一次）
 static long g_last_crash_scan = 0;
 
 // ------------------------------------------------------------------ 工具
@@ -167,6 +168,7 @@ static int vd_count_dir(const char *path) {
 }
 
 static int vd_body_has_tag(const char *line, const char *tag);   // 定义在路径自描述一节之前
+static void vd_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));   // 定义在 vd_emit 之后，emit 内要用
 
 static void vd_open_logfile(struct basedir *b) {
     char path[768];
@@ -194,12 +196,26 @@ static void vd_open_logfile(struct basedir *b) {
     if (b->fp) { chmod(path, 0644); chown(path, 501, 501); }   // Filza 可读可取
 }
 
+static long g_emit_count = 0;
+
 static void vd_emit(const char *line) {
-    // stdout 只回显非高频行（[sample] 每 30s 约 15 行；行首是 "[ts up=..]"，要看行体）
+    // stdout 只回显非高频行（[sample] 已限频；行首是 "[ts up=..]"，要看行体）
     if (!vd_body_has_tag(line, "[sample]")) { fputs(line, stdout); fputc('\n', stdout); fflush(stdout); }
     os_log(OS_LOG_DEFAULT, "videodiagd %{public}s", line);
     pthread_mutex_lock(&g_log_mutex);
+    long ec = ++g_emit_count;
     for (int i = 0; i < g_nbase; i++) {
+        // 每 60 条检查一次文件是否还在：Filza 删掉 sampler.log 后句柄仍指向已 unlink 的
+        // inode，守护会一直写不存在的文件直到重启（build.8 实机教训）——这里自动重建
+        if ((ec % 60) == 0 || !g_bases[i].fp) {
+            char path[768];
+            snprintf(path, sizeof(path), "%s/sampler.log", g_bases[i].logdir);
+            if (access(path, F_OK) != 0) {
+                vd_mkdir_p(g_bases[i].logdir);
+                if (g_bases[i].fp) { fclose(g_bases[i].fp); g_bases[i].fp = NULL; }
+                vd_log("[log] sampler.log 消失（被删除？），重建于 %s", path);
+            }
+        }
         if (!g_bases[i].fp) vd_open_logfile(&g_bases[i]);
         if (!g_bases[i].fp) continue;
         fseek(g_bases[i].fp, 0, SEEK_END);
@@ -340,6 +356,8 @@ static void vd_sample_procs(int loop) {
 
     int found[NWATCH];
     memset(found, 0, sizeof(found));
+    int claimed[NWATCH];
+    memset(claimed, 0, sizeof(claimed));
     double now = vd_mono();
     for (int i = 0; i < cnt; i++) {
         int pid = pids[i];
@@ -351,6 +369,17 @@ static void vd_sample_procs(int loop) {
             if (strncasecmp(name, g_watch[w], 16) == 0) { hit = w; break; }
         if (hit < 0) continue;
         int w = hit;
+        if (claimed[w]) {
+            // 同名多实例（build.8 实机：containermanagerd 有两个常驻进程 56715/56782）。
+            // 一轮只认领第一个命中的 pid，否则两个 pid 交替"认领"互相刷 RESTART。
+            if (!g_dup_logged[w]) {
+                g_dup_logged[w] = 1;
+                vd_log("[sample] %s 同名多实例：pid=%d 与已采样 pid 并存（只采样序号小的）",
+                    g_watch[w], pid);
+            }
+            continue;
+        }
+        claimed[w] = 1;
         found[w] = 1;
         struct watched *ws = &g_w[w];
         int fds = -1;
