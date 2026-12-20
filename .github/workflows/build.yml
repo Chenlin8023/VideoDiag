@@ -12,8 +12,10 @@ permissions:
 
 jobs:
   build:
-    name: build deb (macOS + Xcode toolchain -> FAT arm64+arm64e)
-    runs-on: macos-15-intel
+    name: build deb (macOS arm64 + Xcode toolchain -> FAT arm64+arm64e)
+    # 2026-12-20 起不再用 macos-15-intel：Homebrew 已放弃 Intel macOS（build.4 在 brew 上空耗 1h 后
+    # 因 dpkg-deb 缺失失败）。arm64 runner 上 ldid/dpkg/xz 都有现成包。
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 
@@ -39,6 +41,7 @@ jobs:
       - name: Install ldid
         run: |
           set -u
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_ENV_HINTS=1
           for i in 1 2 3; do
             if brew install ldid dpkg xz; then break; fi
             echo "brew attempt $i failed; retrying in 30s"
@@ -46,14 +49,19 @@ jobs:
           done
           if ! command -v ldid >/dev/null 2>&1; then
             echo "brew did not provide ldid; downloading Procursus binary"
-            sudo curl -fL --retry 5 --retry-delay 10 \
-              -o /usr/local/bin/ldid \
-              https://github.com/ProcursusTeam/ldid/releases/latest/download/ldid_macosx_x86_64
+            ARCH=$(uname -m)
+            for ASSET in "ldid_macosx_${ARCH}" "ldid_macosx_arm64" "ldid_macosx_arm64e" "ldid_macosx_x86_64"; do
+              if sudo curl -fL --retry 3 --retry-delay 10 -o /usr/local/bin/ldid \
+                   "https://github.com/ProcursusTeam/ldid/releases/latest/download/${ASSET}"; then
+                echo "got ${ASSET}"; break
+              fi
+            done
             sudo chmod +x /usr/local/bin/ldid
           fi
           command -v ldid >/dev/null || { echo "ldid still missing"; exit 1; }
           ldid -V || true
-          command -v dpkg-deb >/dev/null || { echo "dpkg-deb missing"; exit 1; }
+          command -v dpkg-deb >/dev/null || { echo "dpkg-deb missing (brew dpkg 未装上，无替代来源)"; exit 1; }
+          echo "runner arch: $(uname -m); ldid: $(command -v ldid); dpkg-deb: $(command -v dpkg-deb)"
 
       - name: Bump version
         run: |
