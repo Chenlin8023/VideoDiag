@@ -919,6 +919,10 @@ static void vd_heartbeat_once(void) {
         double hb = [d doubleForKey:@"HeartbeatSec"];
         if (hb <= 0) hb = 60;
 
+        // 第一时间向守护进程报"我已注入"——放在一切可能耗时/失败的步骤之前
+        // （build.5 实机教训：注入是否发生本身就需要独立证据，不能排在最后）
+        vd_notify(VD_NOTIF_LOADED);
+
         if (!vd_enabled) {
             os_log(vd_oslog, "videodiag disabled by config");
             return;
@@ -928,16 +932,6 @@ static void vd_heartbeat_once(void) {
         vd_log(@"===== LOAD VideoDiag build=%s proc=%@ pid=%d bundle=%@ uptime=%.1fh =====",
             VD_STR(VD_BUILD), NSProcessInfo.processInfo.processName, getpid(), bid, vd_uptime());
         vd_log(@"[log] file=%@", vd_log_path ?: @"(none: 文件写入全部失败，仅 os_log)");
-
-        vd_collect_dyld();
-        for (NSString *l in [vd_dyld_summary componentsSeparatedByString:@"\n"])
-            if (l.length) vd_log(@"%@", l);
-        vd_collect_imp();
-        for (NSString *l in [vd_imp_summary componentsSeparatedByString:@"\n"])
-            if (l.length) vd_log(@"%@", l);
-        vd_collect_prologues();
-        for (NSString *l in [vd_prologue_summary componentsSeparatedByString:@"\n"])
-            if (l.length) vd_log(@"%@", l);
 
         NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
         [nc addObserverForName:AVAudioSessionMediaServicesWereLostNotification
@@ -951,17 +945,28 @@ static void vd_heartbeat_once(void) {
             vd_forensics(@"media-services-reset", nil);
         }];
 
-        vd_generate_probe();
+        %init;
+        vd_log(@"[ctor] hooks installed");
 
+        // 全量类/IMP/prologue 扫描与探针文件生成都放到启动 15s 之后，不抢宿主启动
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15.0 * NSEC_PER_SEC)), vd_q, ^{
+            vd_collect_dyld();
+            for (NSString *l in [vd_dyld_summary componentsSeparatedByString:@"\n"])
+                if (l.length) vd_log(@"%@", l);
+            vd_collect_imp();
+            for (NSString *l in [vd_imp_summary componentsSeparatedByString:@"\n"])
+                if (l.length) vd_log(@"%@", l);
+            vd_collect_prologues();
+            for (NSString *l in [vd_prologue_summary componentsSeparatedByString:@"\n"])
+                if (l.length) vd_log(@"%@", l);
+            vd_generate_probe();
+        });
+
+        // 心跳 60s 一发，首次 20s 后
         vd_hb = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, vd_q);
-        dispatch_source_set_timer(vd_hb, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)),
+        dispatch_source_set_timer(vd_hb, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20 * NSEC_PER_SEC)),
             (uint64_t)(hb * NSEC_PER_SEC), (uint64_t)(2 * NSEC_PER_SEC));
         dispatch_source_set_event_handler(vd_hb, ^{ vd_heartbeat_once(); });
         dispatch_resume(vd_hb);
-
-        %init;
-        vd_log(@"[ctor] hooks installed");
-        // 向守护进程报"我已注入"：不依赖文件写入的独立证据链
-        vd_notify(VD_NOTIF_LOADED);
     }
 }

@@ -14,9 +14,8 @@
 	<true/>
 	<key>UserName</key>
 	<string>root</string>
-	<key>StandardOutPath</key>
-	<string>/var/mobile/Library/Logs/VideoDiag/daemon-stdout.log</string>
-	<key>StandardErrorPath</key>
-	<string>/var/mobile/Library/Logs/VideoDiag/daemon-stderr.log</string>
+	<!-- 不设 StandardOutPath / StandardErrorPath：build.5 实机证实 jbroot launchd 会把这两个路径
+	     改写成 <jbroot>/var/mobile/Library/Logs/VideoDiag/ 下的文件（真实路径看不到、Filza 取不出）。
+	     守护进程的启动诊断改为一律写进 sampler.log + os_log，不依赖 launchd 的标准输出。 -->
 </dict>
 </plist>

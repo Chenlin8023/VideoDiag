@@ -10,9 +10,10 @@
 //   5. notify(com.chenlin8023.videodiag.snapshot) 或 trigger 文件 → 立即出快照。
 //
 //  自描述（build.1 教训：RootHide 上"日志目录只有两个空的 launchd 文件"无从判读）：
-//   - 启动即向 stdout 打印 pid/uid/可执行路径/工作目录 + 三个候选基址的探测结果；
-//     launchd 把 stdout 落到 daemon-stdout.log，Filza 直接可读，不依赖任何路径假设；
-//   - 日志同时镜像到所有可写候选目录的 sampler.log + os_log（PC 侧 syslog live 兜底）；
+//   - 启动即打印 pid/uid/可执行路径/工作目录 + 三个候选基址的探测结果；
+//   - 这些诊断行进 os_log，并在日志目录确定后回放进 sampler.log
+//     （build.5 实机：launchd 把 stdout 文件落到 jbroot 内部路径，Filza 取不出，
+//       所以不再依赖 launchd 的 StandardOutPath，plist 里已去掉该键）；
 //   - 不调用任何 shell（jbroot 语境下 /bin/sh 未必可见）。
 // =============================================================================
 
@@ -60,7 +61,7 @@ extern int proc_pid_rusage(int pid, int flavor, void *buffer);
 #define VD_NOTIF_LOADED "com.chenlin8023.videodiag.loaded"
 #define VD_NOTIF_HB     "com.chenlin8023.videodiag.hb"
 #define VD_SAMPLE_SEC  30
-#define VD_IOKIT_SEC   300
+#define VD_IOKIT_SEC   60
 #define VD_CRASH_SEC   30
 #define VD_AGG_SEC     300
 #define VD_ROTATE_BYTES (2 * 1024 * 1024)
@@ -84,22 +85,28 @@ static volatile int g_run = 1;
 
 // ------------------------------------------------------------------ 观察名单
 
+// 进程名取自 proc_name（= p_comm，最多 16 字符），按前 16 字符不区分大小写匹配；
+// 同一进程只允许被第一个命中的观察名认领（build.5 实机：mobileslideshow / MobileSlideShow
+// 两个写法同时命中相册，采样行成对重复，且 name 字段从未赋值，全表打印 (null)）。
 static const char *g_watch[] = {
     "photolibraryd", "mediaplaybackd", "videocodecd", "mediaparserd",
-    "mediaserverd", "audiomxd", "coreaudiod", "audiod", "mediaremoted",
-    "medialibraryd", "assetsd", "appstored", "mobileslideshow",
-    "MobileSlideShow", "WeChat", "SpringBoard", "CallAudioService",
+    "mediaserverd", "audiomxd", "coreaudiod", "mediaremoted",
+    "medialibraryd", "assetsd", "appstored", "MobileSlideShow",
+    "WeChat", "SpringBoard", "CallAudioService",
     "CallAssistTool", "backboardd", "photoanalysisd", "mediaanalysisd",
     "containermanagerd", "extensiond"
 };
 #define NWATCH ((int)(sizeof(g_watch) / sizeof(g_watch[0])))
 
+// 注入层目标宿主：这些进程在运行却收不到 [tweak] LOADED / 心跳，就是注入没有发生
+static const char *g_inject_hosts[] = { "MobileSlideShow", "WeChat", NULL };
+
 static const char *g_crash_interest[] = {
     "photolibraryd", "mediaplaybackd", "videocodecd", "mediaparserd",
-    "mediaserverd", "audiomxd", "coreaudiod", "audiod", "mediaremoted",
+    "mediaserverd", "audiomxd", "coreaudiod", "mediaremoted",
     "medialibraryd", "assetsd", "appstored", "mobileslideshow",
-    "MobileSlideShow", "WeChat", "JetsamEvent", "backboardd",
-    "SpringBoard", "extensiond", "CallAudioService", "videodiagd"
+    "MobileSlideShow", "Photos", "PHPicker", "WeChat", "JetsamEvent", "backboardd",
+    "SpringBoard", "extensiond", "CallAudioService", "sandboxd", "kernel", "videodiagd"
 };
 #define NCINTEREST ((int)(sizeof(g_crash_interest) / sizeof(g_crash_interest[0])))
 
@@ -107,6 +114,9 @@ struct sample { long ts; int pid; int fds; double fp_mb; };
 struct watched {
     const char *name;
     int last_pid;   // 0=从未见到  -1=已知不在  >0=上次见到的 pid
+    double seen_since;   // 当前 pid 首次被采到的单调时刻（注入检查的宽限期起点）
+    int report_pid;    // 最近一次上报 LOADED/心跳的 pid（0=从未）
+    int warned_pid;    // 已提示过"运行中但未上报"的 pid
     int hist_n;
     struct sample hist[VD_HIST];
 };
@@ -115,18 +125,18 @@ static long g_last_crash_scan = 0;
 
 // ------------------------------------------------------------------ 工具
 
+static double vd_mono(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
 static double vd_uptime(void) {
     struct timeval boot;
     size_t sz = sizeof(boot);
     int mib[2] = {CTL_KERN, KERN_BOOTTIME};
     if (sysctl(mib, 2, &boot, &sz, NULL, 0) != 0) return -1;
     return (double)time(NULL) - (double)boot.tv_sec;
-}
-
-static double vd_mono(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
 }
 
 static int vd_mkdir_p(const char *path) {
@@ -215,19 +225,12 @@ static void vd_log(const char *fmt, ...) {
     vd_emit(line);
 }
 
-static int vd_strcasestr(const char *h, const char *n) {
-    if (!h || !n) return 0;
-    for (; *h; h++) {
-        size_t i = 0;
-        while (n[i] && h[i] &&
-               tolower((unsigned char)h[i]) == tolower((unsigned char)n[i])) i++;
-        if (!n[i]) return 1;
-    }
-    return 0;
-}
+// 启动诊断行：stdout + os_log 双写，并攒进缓冲；找到可写目录后回放进 sampler.log
+// （build.5 实机：launchd 把 stdout 文件落在 jbroot 内部路径，Filza 取不出；
+//   sampler.log 才是稳定通道，所以 [path] 等诊断行必须也进 sampler.log）。
+static char g_diag_buf[8192];
+static size_t g_diag_len;
 
-// 启动诊断行：stdout + os_log 双写。build.5 实机教训：launchd 建的 daemon-stdout.log
-// 普通用户读不出（Filza 分享/保存都失败），只走 stdout 的诊断等于没有——必须同时进 os_log。
 static void vd_diag(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void vd_diag(const char *fmt, ...) {
     char buf[2048];
@@ -239,6 +242,12 @@ static void vd_diag(const char *fmt, ...) {
     fputc('\n', stdout);
     fflush(stdout);
     os_log(OS_LOG_DEFAULT, "videodiagd %{public}s", buf);
+    size_t len = strlen(buf);
+    if (g_diag_len + len + 1 < sizeof(g_diag_buf)) {
+        memcpy(g_diag_buf + g_diag_len, buf, len);
+        g_diag_len += len;
+        g_diag_buf[g_diag_len++] = '\n';
+    }
 }
 
 // 行体（跳过开头的 "[ts up=..]"）是否以 tag 开头
@@ -314,7 +323,13 @@ static void vd_count_fds(int pid, int *fds) {
     *fds = (bytes > 0) ? bytes / 8 : -1;
 }
 
-static void vd_sample_procs(void) {
+static int vd_is_inject_host(int w) {
+    for (int i = 0; g_inject_hosts[i]; i++)
+        if (strcmp(g_watch[w], g_inject_hosts[i]) == 0) return 1;
+    return 0;
+}
+
+static void vd_sample_procs(int loop) {
     int n = proc_listallpids(NULL, 0);
     if (n <= 0) { vd_log("[sample] proc_listallpids failed=%d", n); return; }
     n += 16;
@@ -325,36 +340,52 @@ static void vd_sample_procs(void) {
 
     int found[NWATCH];
     memset(found, 0, sizeof(found));
+    double now = vd_mono();
     for (int i = 0; i < cnt; i++) {
         int pid = pids[i];
         if (pid <= 0) continue;
         char name[128];
         if (proc_name(pid, name, sizeof(name)) <= 0) continue;
-        for (int w = 0; w < NWATCH; w++) {
-            if (strcasecmp(name, g_watch[w]) != 0) continue;
-            found[w] = 1;
-            struct watched *ws = &g_w[w];
-            int fds = -1;
-            double fp = -1;
-            vd_count_fds(pid, &fds);
-            struct rusage_info_v4 ru;
-            memset(&ru, 0, sizeof(ru));
-            if (proc_pid_rusage(pid, RUSAGE_INFO_V4, (void *)&ru) == 0)
-                fp = (double)ru.ri_phys_footprint / 1048576.0;
-            if (ws->last_pid > 0 && ws->last_pid != pid)
-                vd_log("[RESTART] %s pid %d -> %d （崩溃重启或被杀，结合 CrashReporter 判读）",
-                    ws->name, ws->last_pid, pid);
-            else if (ws->last_pid < 0)
-                vd_log("[sample] %s 出现 pid=%d（此前不在运行）", ws->name, pid);
-            if (ws->last_pid != pid) ws->hist_n = 0;
-            ws->last_pid = pid;
-            struct sample *s = &ws->hist[ws->hist_n % VD_HIST];
-            s->ts = (long)time(NULL);
-            s->pid = pid;
-            s->fds = fds;
-            s->fp_mb = fp;
-            ws->hist_n++;
+        int hit = -1;
+        for (int w = 0; w < NWATCH; w++)
+            if (strncasecmp(name, g_watch[w], 16) == 0) { hit = w; break; }
+        if (hit < 0) continue;
+        int w = hit;
+        found[w] = 1;
+        struct watched *ws = &g_w[w];
+        int fds = -1;
+        double fp = -1;
+        vd_count_fds(pid, &fds);
+        struct rusage_info_v4 ru;
+        memset(&ru, 0, sizeof(ru));
+        if (proc_pid_rusage(pid, RUSAGE_INFO_V4, (void *)&ru) == 0)
+            fp = (double)ru.ri_phys_footprint / 1048576.0;
+        int changed = (ws->last_pid != pid);
+        if (changed) { ws->hist_n = 0; ws->seen_since = now; }
+        if (ws->last_pid > 0 && changed)
+            vd_log("[RESTART] %s pid %d -> %d （崩溃重启/被杀/空闲退出，结合 CrashReporter 判读）",
+                ws->name, ws->last_pid, pid);
+        else if (ws->last_pid <= 0 && changed)
+            vd_log("[sample] %s 出现 pid=%d（此前不在运行）", ws->name, pid);
+        ws->last_pid = pid;
+        struct sample *s = &ws->hist[ws->hist_n % VD_HIST];
+        s->ts = (long)time(NULL);
+        s->pid = pid;
+        s->fds = fds;
+        s->fp_mb = fp;
+        ws->hist_n++;
+        // 常规采样行每 10 轮（5 分钟）记一条；PID 刚变化那一轮必记。历史值始终进快照。
+        if (changed || loop % 10 == 0)
             vd_log("[sample] %-18s pid=%-6d fds=%-6d fp=%.0fMB", ws->name, pid, fds, fp);
+        // 注入检查：目标宿主已运行 90s（心跳 60s 一发）而注入层从未为这个 pid 上报
+        if (vd_is_inject_host(w) && ws->report_pid != pid && ws->warned_pid != pid &&
+            now - ws->seen_since >= 90.0) {
+            ws->warned_pid = pid;
+            vd_log("[inject] %s pid=%d 已运行 %.0fs，注入层未上报 —— tweak 没进这个进程。%s",
+                ws->name, pid, now - ws->seen_since,
+                (strcmp(g_watch[w], "WeChat") == 0 ?
+                 "微信：RootHide Bootstrap → App List 打开微信的注入开关后彻底退出微信重开。" :
+                 "相册是系统 App 本应默认注入：检查 Bootstrap App List 里相册是否被关。"));
         }
     }
     free(pids);
@@ -370,6 +401,8 @@ static void vd_sample_procs(void) {
 }
 
 // ------------------------------------------------------------ 2) IOKit 计数
+
+static long g_iokit_beat = 0;
 
 static void vd_iokit_counts(void) {
     // theos vendor IOKitLib：IORegistryGetRootEntry(masterPort) 单参直接返回根
@@ -391,34 +424,47 @@ static void vd_iokit_counts(void) {
         CFRelease(diag);
         return;
     }
+    // 只认四个确切类名：AppleAVD=解码 kext，AppleAVDUserClient=硬解会话（系统级计数），
+    // AppleAVE2Driver/AppleAVE2UserClient=编码 kext/会话。build.5 实机教训：按子串大小写不敏感
+    // 匹配 AVD/AVE/ANE 会误中 RTBuddySlaveMemoryBuffer(Sl-AVE-)、IORegistryPlane(-ANE-) 等，
+    // 每 5 分钟刷 90 行噪声。
+    static const char *want[] = { "AppleAVD", "AppleAVDUserClient", "AppleAVE2Driver", "AppleAVE2UserClient" };
+    long vals[4] = { -1, -1, -1, -1 };
     CFIndex n = CFDictionaryGetCount(classes);
     if (n > 0) {
         const void **keys = (const void **)malloc((size_t)n * sizeof(void *));
-        const void **vals = (const void **)malloc((size_t)n * sizeof(void *));
-        if (keys && vals) {
-            CFDictionaryGetKeysAndValues(classes, keys, vals);
-            int shown = 0;
+        const void **vals2 = (const void **)malloc((size_t)n * sizeof(void *));
+        if (keys && vals2) {
+            CFDictionaryGetKeysAndValues(classes, keys, vals2);
             for (CFIndex i = 0; i < n; i++) {
                 char kb[128];
                 if (!CFStringGetCString((CFStringRef)keys[i], kb, sizeof(kb), kCFStringEncodingUTF8))
                     continue;
-                // 只挑媒体相关类：AVD(解码)/AVE(编码)/Video/Codec/ANE(神经网络，仅对照)
-                if (!vd_strcasestr(kb, "AVD") && !vd_strcasestr(kb, "AVE") &&
-                    !vd_strcasestr(kb, "Video") && !vd_strcasestr(kb, "Codec") &&
-                    !vd_strcasestr(kb, "ANE"))
-                    continue;
                 long cnt = -1;
-                if (vals[i] && CFGetTypeID(vals[i]) == CFNumberGetTypeID())
-                    CFNumberGetValue((CFNumberRef)vals[i], kCFNumberLongType, &cnt);
-                vd_log("[iokit] %-40s live=%ld", kb, cnt);
-                shown++;
+                if (vals2[i] && CFGetTypeID(vals2[i]) == CFNumberGetTypeID())
+                    CFNumberGetValue((CFNumberRef)vals2[i], kCFNumberLongType, &cnt);
+                // 首轮把名字里含 AVD/AVE（大小写敏感）的类各列一次，用来核对类名是否换过
+                if (g_iokit_beat == 0 && (strstr(kb, "AVD") || strstr(kb, "AVE")))
+                    vd_log("[iokit-dump] %-40s live=%ld", kb, cnt);
+                for (int j = 0; j < 4; j++)
+                    if (strcmp(kb, want[j]) == 0) vals[j] = cnt;
             }
-            if (!shown) vd_log("[iokit] Classes=%ld，但无 AVD/AVE/Video/Codec/ANE 命中（类名可能不同，需换关键字）", (long)n);
         }
         free(keys);
-        free(vals);
+        free(vals2);
     }
     CFRelease(diag);
+
+    char body[200];
+    snprintf(body, sizeof(body), "[iokit] AppleAVD=%ld 硬解会话(AppleAVDUserClient)=%ld "
+        "AppleAVE2Driver=%ld 编码会话(AppleAVE2UserClient)=%ld%s",
+        vals[0], vals[1], vals[2], vals[3],
+        (vals[1] < 0 && vals[2] < 0) ? "（类名未命中，对照 [iokit-dump]）" : "");
+    // 数值变化才记一条，另每 15 轮（15 分钟）留一条基线
+    static char last[200];
+    if (strcmp(body, last) != 0 || g_iokit_beat % 15 == 0) vd_log("%s", body);
+    snprintf(last, sizeof(last), "%s", body);
+    g_iokit_beat++;
 }
 
 // ------------------------------------------------------- 3) 崩溃报告监控
@@ -461,131 +507,162 @@ static void vd_watch_crash(void) {
 
 // tweak 日志落点（与 VideoDiag.xm 的解析顺序一致）：Library/Logs → Library/Caches → tmp
 static const char *g_log_cands[] = { "Library/Logs/VideoDiag.log", "Library/Caches/VideoDiag.log", "tmp/VideoDiag.log", NULL };
+// 容器根（相对 g_mobile）：普通 App / App 扩展（PHPicker、PhotosUIService 之类）
+static const char *g_agg_roots[] = { "Containers/Data/Application", "Containers/Data/PluginKitPlugin", NULL };
 // 关注的宿主（容器元数据里的 MCMMetadataIdentifier 以明文出现，字节匹配即可）
 static const char *g_target_bundles[] = {
     "com.apple.mobileslideshow", "com.tencent.xin", "com.apple.PhotosUIService", "com.apple.PhotosPicker", NULL
 };
 
 struct agg_off {
-    char uuid[96];
-    char bundle[128];   // 命中的 bundle id，未命中为空
-    char src[512];      // 实际使用的日志相对路径
+    char key[128];      // "A:<uuid>" 普通容器 / "P:<uuid>" 扩展容器
+    char bundle[128];   // 宿主 bundle id（来自容器元数据或 tweak 日志头）
+    char src[512];      // 日志文件完整路径
     long off;
     struct agg_off *next;
 };
 static struct agg_off *g_offsets;
 static int vd_agg_fail_count = 0;
 
-static struct agg_off *vd_offset_slot(const char *uuid) {
+static struct agg_off *vd_offset_slot(const char *key) {
     struct agg_off *o = g_offsets;
     while (o) {
-        if (strcmp(o->uuid, uuid) == 0) return o;
+        if (strcmp(o->key, key) == 0) return o;
         o = o->next;
     }
     o = (struct agg_off *)malloc(sizeof(struct agg_off));
     if (!o) return NULL;
     memset(o, 0, sizeof(*o));
-    snprintf(o->uuid, sizeof(o->uuid), "%s", uuid);
+    snprintf(o->key, sizeof(o->key), "%s", key);
     o->next = g_offsets;
     g_offsets = o;
     return o;
 }
 
-static void vd_bundle_for_container(const char *appsdir, const char *uuid, char *out, size_t outsz) {
+// 宿主归属：先读容器元数据；读不到再从 tweak 日志头行取 bundle=
+// （build.5 实机：只认出了微信容器，相册容器靠元数据没识别出来——不能再依赖它）
+static void vd_bundle_for_container(const char *dir, char *out, size_t outsz) {
     out[0] = 0;
     char p[1100];
-    snprintf(p, sizeof(p), "%s/%s/.com.apple.mobile_container_manager.metadata.plist", appsdir, uuid);
+    snprintf(p, sizeof(p), "%s/.com.apple.mobile_container_manager.metadata.plist", dir);
     FILE *f = fopen(p, "rb");
-    if (!f) return;
-    char buf[16384];
-    size_t n = fread(buf, 1, sizeof(buf), f);
-    fclose(f);
-    for (int i = 0; g_target_bundles[i]; i++) {
-        size_t bl = strlen(g_target_bundles[i]);
-        if (n >= bl && memmem(buf, n, g_target_bundles[i], bl)) {
-            snprintf(out, outsz, "%s", g_target_bundles[i]);
+    if (f) {
+        char buf[16384];
+        size_t n = fread(buf, 1, sizeof(buf), f);
+        fclose(f);
+        for (int i = 0; g_target_bundles[i]; i++) {
+            size_t bl = strlen(g_target_bundles[i]);
+            if (n >= bl && memmem(buf, n, g_target_bundles[i], bl)) {
+                snprintf(out, outsz, "%s", g_target_bundles[i]);
+                return;
+            }
+        }
+    }
+    for (int c = 0; g_log_cands[c]; c++) {
+        snprintf(p, sizeof(p), "%s/%s", dir, g_log_cands[c]);
+        FILE *lf = fopen(p, "r");
+        if (!lf) continue;
+        char line[1024];
+        while (fgets(line, sizeof(line), lf)) {
+            char *b = strstr(line, "bundle=");
+            if (!b) continue;
+            char *e = strchr(b + 7, ' ');
+            if (e) *e = 0;
+            snprintf(out, outsz, "%s", b + 7);
+            fclose(lf);
             return;
         }
+        fclose(lf);
     }
 }
 
 static void vd_aggregate_logs(void) {
     if (g_nbase == 0) return;
-    char appsdir[700];
-    snprintf(appsdir, sizeof(appsdir), "%s/Containers/Data/Application", g_mobile);
-    DIR *d = opendir(appsdir);
-    if (!d) {
-        if ((vd_agg_fail_count++ % 40) == 0)
-            vd_log("[agg] opendir %s failed errno=%d（每 40 次记一条）", appsdir, errno);
-        return;
-    }
-    struct dirent *e;
-    while ((e = readdir(d)) != NULL) {
-        if (e->d_name[0] == '.') continue;
-        struct agg_off *slot = vd_offset_slot(e->d_name);
-        if (!slot) break;
-        if (!slot->bundle[0] && !slot->src[0]) {
-            // 首次见到该容器：识别归属并记一条映射，Filza 里照着 UUID 就能直接找到
-            char bundle[128];
-            vd_bundle_for_container(appsdir, e->d_name, bundle, sizeof(bundle));
-            if (bundle[0]) {
-                snprintf(slot->bundle, sizeof(slot->bundle), "%s", bundle);
-                vd_log("[container] %s -> %s/%s", bundle, appsdir, e->d_name);
-            }
+    for (int r = 0; g_agg_roots[r]; r++) {
+        char root[760];
+        snprintf(root, sizeof(root), "%s/%s", g_mobile, g_agg_roots[r]);
+        DIR *d = opendir(root);
+        if (!d) {
+            if ((vd_agg_fail_count++ % 40) == 0)
+                vd_log("[agg] opendir %s failed errno=%d（每 40 次记一条）", root, errno);
+            continue;
         }
-        if (!slot->bundle[0]) continue;   // 只聚合关注宿主的容器，别的 App 不碰
+        struct dirent *e;
+        while ((e = readdir(d)) != NULL) {
+            if (e->d_name[0] == '.') continue;
+            char dir[1100];
+            snprintf(dir, sizeof(dir), "%s/%s", root, e->d_name);
+            struct stat st;
+            if (stat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) continue;
 
-        char logp[1200];
-        struct stat st;
-        int have = 0;
-        for (int c = 0; g_log_cands[c] && !have; c++) {
-            // 已锁定某个落点后就不再换（避免两处都有时来回跳）
-            if (slot->src[0] && strcmp(slot->src, g_log_cands[c]) != 0) continue;
-            snprintf(logp, sizeof(logp), "%s/%s/%s", appsdir, e->d_name, g_log_cands[c]);
-            if (stat(logp, &st) == 0 && S_ISREG(st.st_mode)) {
-                if (!slot->src[0]) snprintf(slot->src, sizeof(slot->src), "%s", g_log_cands[c]);
-                have = 1;
+            // 直接按三个落点探测日志文件：有文件才算命中，不依赖容器元数据可读
+            char logp[1200];
+            int have = 0;
+            for (int c = 0; g_log_cands[c] && !have; c++) {
+                snprintf(logp, sizeof(logp), "%s/%s", dir, g_log_cands[c]);
+                if (stat(logp, &st) == 0 && S_ISREG(st.st_mode)) have = 1;
             }
-        }
-        if (!have || st.st_size == 0) continue;
-        long off = slot->off;
-        if (st.st_size < off) {
-            vd_log("[agg] %s 日志被裁剪（rotate），重读全量", slot->bundle);
-            off = 0;
-        }
-        if (st.st_size == off) continue;
-        FILE *src = fopen(logp, "rb");
-        if (!src) continue;
-        const char *shortn = strrchr(slot->bundle, '.');
-        shortn = shortn ? shortn + 1 : slot->bundle;
-        char outp[820];
-        snprintf(outp, sizeof(outp), "%s/combined-%s.log", g_bases[0].logdir, shortn);
-        FILE *dst = fopen(outp, "a");
-        if (!dst) { fclose(src); continue; }
-        if (off == 0) {
-            char first[512];
-            first[0] = 0;
-            if (fgets(first, sizeof(first), src)) {
-                char *nl = strchr(first, '\n');
-                if (nl) *nl = 0;
-                fprintf(dst, "[agg-head] bundle=%s container=%.8s src=%s\n    %s\n",
-                    slot->bundle, e->d_name, slot->src, first);
+            if (!have) continue;
+
+            char key[128];
+            snprintf(key, sizeof(key), "%c:%s", r == 0 ? 'A' : 'P', e->d_name);
+            struct agg_off *slot = vd_offset_slot(key);
+            if (!slot) break;
+            if (!slot->bundle[0]) {
+                char bundle[128];
+                vd_bundle_for_container(dir, bundle, sizeof(bundle));
+                if (bundle[0]) {
+                    snprintf(slot->bundle, sizeof(slot->bundle), "%s", bundle);
+                    vd_log("[container] %s -> %s", slot->bundle, dir);
+                } else {
+                    snprintf(slot->bundle, sizeof(slot->bundle), "unknown(%.8s)", e->d_name);
+                    vd_log("[container] 未识别宿主（日志头无 bundle=） -> %s", dir);
+                }
             }
-            vd_log("[agg] %s 新发现日志 → %s", slot->bundle, outp);
+
+            if (st.st_size == 0) continue;
+            long off = slot->off;
+            if (st.st_size < off) {
+                vd_log("[agg] %s 日志被裁剪（rotate），重读全量", slot->bundle);
+                off = 0;
+            }
+            if (st.st_size == off) continue;
+            FILE *src = fopen(logp, "rb");
+            if (!src) continue;
+            char shortn[64];
+            const char *dot = strrchr(slot->bundle, '.');
+            snprintf(shortn, sizeof(shortn), "%s", dot ? dot + 1 : slot->bundle);
+            for (char *q = shortn; *q; q++)   // UUID 一类的宿主名里可能带括号，文件名只留安全字符
+                if (!isalnum((unsigned char)*q) && *q != '-' && *q != '_') *q = '_';
+            char outp[820];
+            snprintf(outp, sizeof(outp), "%s/combined-%s.log", g_bases[0].logdir, shortn);
+            FILE *dst = fopen(outp, "a");
+            if (!dst) { fclose(src); continue; }
+            if (off == 0) {
+                char first[512];
+                first[0] = 0;
+                if (fgets(first, sizeof(first), src)) {
+                    char *nl = strchr(first, '\n');
+                    if (nl) *nl = 0;
+                    fprintf(dst, "[agg-head] bundle=%s container=%s src=%s\n    %s\n",
+                        slot->bundle, e->d_name, logp, first);
+                }
+                vd_log("[agg] %s 新发现日志 → %s", slot->bundle, outp);
+            }
+            fseek(src, off, SEEK_SET);
+            char buf[65536];
+            size_t rn;
+            long copied = 0;
+            while ((rn = fread(buf, 1, sizeof(buf), src)) > 0) {
+                fwrite(buf, 1, rn, dst);
+                copied += (long)rn;
+            }
+            slot->off = off + copied;
+            fclose(dst);
+            fclose(src);
         }
-        fseek(src, off, SEEK_SET);
-        char buf[65536];
-        size_t rn;
-        long copied = 0;
-        while ((rn = fread(buf, 1, sizeof(buf), src)) > 0) {
-            fwrite(buf, 1, rn, dst);
-            copied += (long)rn;
-        }
-        slot->off = off + copied;
-        fclose(dst);
-        fclose(src);
+        closedir(d);
     }
-    closedir(d);
 }
 
 // ------------------------------------------- 4b) tweak 侧"我已注入"/心跳通知
@@ -598,6 +675,9 @@ static void vd_tweak_notify(const char *kind, int token, int throttle) {
     int pid = (int)state;
     char name[128] = "?";
     if (pid <= 0 || proc_name(pid, name, sizeof(name)) <= 0) snprintf(name, sizeof(name), "?");
+    // 记到观察槽位，供 [inject] 检查判断"宿主在跑却没上报"
+    for (int w = 0; w < NWATCH; w++)
+        if (strncasecmp(name, g_watch[w], 16) == 0) { g_w[w].report_pid = pid; g_w[w].warned_pid = 0; break; }
     if (throttle) {
         int slot = pid > 0 ? pid % 1024 : 1023;
         int n = ++vd_hb_seen[slot];
@@ -689,6 +769,8 @@ int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
     umask(022);   // 自己建的日志文件 0644（launchd 的 umask 可能是 077）
+    // 观察槽位的 name 必须先赋值（build.5 实机：漏了这一步，采样行进程名全是 (null)）
+    for (int w = 0; w < NWATCH; w++) g_w[w].name = g_watch[w];
     // launchd 建的 daemon-std*.log 普通用户读不出（build.5 实机：Filza 分享/保存都失败）→ 立刻放开
     (void)fchmod(1, 0644);
     (void)fchown(1, 501, 501);
@@ -725,8 +807,14 @@ int main(int argc, char **argv) {
         chown(g_bases[i].logdir, 501, 501);
     }
 
-    vd_log("===== videodiagd hello build=" VD_STR(VD_BUILD) " pid=%d mobile=%s =====",
-        getpid(), g_mobile);
+    vd_log("===== videodiagd hello build=" VD_STR(VD_BUILD) " pid=%d uid=%d euid=%d mobile=%s =====",
+        getpid(), getuid(), geteuid(), g_mobile);
+    // 回放启动诊断（[path]/[env] 等）：日志目录已确定，这些行必须进 sampler.log
+    {
+        char *save = NULL;
+        for (char *ln = strtok_r(g_diag_buf, "\n", &save); ln; ln = strtok_r(NULL, "\n", &save))
+            vd_log("[diag] %s", ln);
+    }
     vd_log("watch list: %d names, sample=%ds iokit=%ds crash=%ds agg=%ds",
         NWATCH, VD_SAMPLE_SEC, VD_IOKIT_SEC, VD_CRASH_SEC, VD_AGG_SEC);
 
@@ -756,7 +844,7 @@ int main(int argc, char **argv) {
     double next_iokit = t0 + 5, next_agg = t0 + 10, now;
     int loop = 0;
     while (g_run) {
-        vd_sample_procs();
+        vd_sample_procs(loop);
         vd_watch_crash();
         now = vd_mono();
         if (now >= next_iokit) { vd_iokit_counts(); next_iokit = now + VD_IOKIT_SEC; }
@@ -769,7 +857,8 @@ int main(int argc, char **argv) {
                 vd_snapshot("trigger-file");
             }
         }
-        if (++loop % 120 == 0)   // 约每小时一条心跳，证明守护仍在
+        loop++;
+        if (loop % 120 == 0)   // 约每小时一条心跳，证明守护仍在
             vd_log("[beat] alive loops=%d bases=%d", loop, g_nbase);
         for (int i = 0; i < VD_SAMPLE_SEC && g_run; i++) sleep(1);
     }

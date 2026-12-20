@@ -83,13 +83,23 @@ jobs:
           export PATH="$THEOS/bin:$PATH"
           make package FINALPACKAGE=1 DEBUG=0 VD_BUILD="$VERSION" 2>&1 | tee build.log
 
-      - name: Assert FAT slices in tweak dylib
+      - name: Assert FAT slices + substrate linkage in tweak dylib
         run: |
           set -euo pipefail
           DYLIB=$(find .theos/obj -name 'VideoDiag.dylib' | head -1)
           test -n "$DYLIB"
           # 硬规则 3：相册是 arm64e 进程、微信是 arm64 进程 → 双切片缺一不可
           lipo -info "$DYLIB" | tee /dev/stderr | grep -q 'arm64 \+arm64e\|arm64e \+arm64'
+          # roothide 原生包：substrate 依赖必须是 jbroot 相对路径。build.1~6 用了 theos 默认链接，
+          # 产出绝对路径 /Frameworks/CydiaSubstrate.framework/CydiaSubstrate（设备上不存在），
+          # dyld 拒载 → 注入层从未进入相册。设备上确认能加载的 tweak 全是 @loader_path/.jbroot 形态。
+          echo "--- VideoDiag.dylib depends ---"
+          otool -L "$DYLIB" | tee /dev/stderr
+          otool -L "$DYLIB" | grep -q '@loader_path/.jbroot/usr/lib/libsubstrate.dylib' \
+            || { echo "VideoDiag.dylib does not link the roothide substrate stub"; exit 1; }
+          if otool -L "$DYLIB" | grep -q 'CydiaSubstrate.framework'; then
+            echo "VideoDiag.dylib still links /Frameworks/CydiaSubstrate.framework (unresolvable on RootHide)"; exit 1
+          fi
 
       - name: Normalize deb ownership to root:wheel
         # theos dm.pl 在非 root 构建环境保留构建者属主（CI 上是 uid 501）；

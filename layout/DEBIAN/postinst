@@ -7,6 +7,8 @@
 # install.log：把本次安装时 launchd 对本任务的理解原样落盘到真实路径。
 # build.1 实机出现"日志目录只有两个空的 launchd 文件"而无从判读，
 # 此后这类现象先看这个文件：program 路径是否被正确前置、state、last exit code。
+# build.5 实机补充：jbroot launchctl 把 system 域提示为 user/foreground、实际落在 user/501
+# 域，任务照常运行（rc=0）；StandardOutPath 被改写进 jbroot 内部路径，故已不再使用。
 
 REAL_VAR="/var/mobile"
 [ -d /rootfs/var/mobile ] && REAL_VAR=/rootfs/var/mobile
@@ -44,18 +46,19 @@ chmod 0755 "$LOGDIR" 2>/dev/null
           /Library/MobileSubstrate/DynamicLibraries/VideoDiag.plist 2>&1
     echo "-- launchctl bootout (errors expected on first install) --"
     launchctl bootout system/com.chenlin8023.videodiagd 2>&1
+    # build.5 及以前 launchd 把 stdout/stderr 落在 jbroot 内部路径（本脚本语境下即裸路径），
+    # 新版不再使用，清掉旧文件免得混淆
+    rm -f /var/mobile/Library/Logs/VideoDiag/daemon-stdout.log \
+          /var/mobile/Library/Logs/VideoDiag/daemon-stderr.log 2>/dev/null
     echo "-- launchctl bootstrap --"
     launchctl bootstrap system /Library/LaunchDaemons/com.chenlin8023.videodiagd.plist 2>&1
     echo "bootstrap rc=$?"
     sleep 4
-    # launchd 建的 daemon-std*.log 普通用户读不出（build.5 实机：Filza 分享/保存都失败）
-    chmod 0644 "$LOGDIR/daemon-stdout.log" "$LOGDIR/daemon-stderr.log" 2>/dev/null
-    chown 501:501 "$LOGDIR/daemon-stdout.log" "$LOGDIR/daemon-stderr.log" 2>/dev/null
     ls -l "$LOGDIR" >> "$LOG" 2>&1
     echo "-- launchctl print system/com.chenlin8023.videodiagd --"
     launchctl print system/com.chenlin8023.videodiagd 2>&1
-    echo "-- daemon-stdout.log so far --"
-    cat "$LOGDIR/daemon-stdout.log" 2>&1
+    echo "-- sampler.log head（守护进程自报身份 + [path] 诊断）--"
+    head -40 "$LOGDIR/sampler.log" 2>&1
     echo "===== end ====="
 } >> "$LOG" 2>&1
 

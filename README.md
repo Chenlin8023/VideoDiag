@@ -14,7 +14,7 @@ iPhone 15 Pro / iOS 17.2.1 / RootHide：用一段时间后相册视频播不了�
 | 组件 | 形态 | 作用 |
 |---|---|---|
 | `VideoDiag.dylib` | FAT arm64+arm64e，注入相册/微信/PHPicker 宿主 | 注入清单+媒体类 swizzle 溯源；PhotoKit 三类请求与 AVPlayer/AVPlayerItem/导出全程记录；故障时自证探针（VT 硬解、探针 MP4 试播、文件可读性）+ 资源快照 |
-| `videodiagd` | root LaunchDaemon（KeepAlive） | 每 30s 采样媒体守护进程 PID/fd/内存（PID 跳变=崩溃重启）；IOKit 解码会话数；CrashReporter 新 `.ips` 监控；聚合容器日志；快照 |
+| `videodiagd` | root LaunchDaemon（KeepAlive） | 每 30s 采样媒体守护进程 PID/fd/内存（PID 跳变=崩溃重启）；每 60s 读 IOKit 硬解/编码会话数（变化才记）；CrashReporter 新 `.ips` 监控；聚合容器日志；宿主在运行却收不到注入层上报时直接给出 `[inject]` 行；快照 |
 
 **QQ 不注入**：QQ 对越狱做了屏蔽，保持其注入开关关闭，诊断只覆盖相册 + 微信。
 
@@ -26,32 +26,33 @@ iPhone 15 Pro / iOS 17.2.1 / RootHide：用一段时间后相册视频播不了�
    （相册是系统 App，默认注入；**QQ 不要开**。）
 3. **注销**（Respring）。
 4. **验收**（三条都在才算装好）：
-   - `/var/mobile/Library/Logs/VideoDiag/daemon-stdout.log` 有
-     `videodiagd build=… start pid=…` 与 `[path] …` 几行（守护进程自报身份）；
-   - 同目录出现 `sampler.log`，里面有 `videodiagd hello` 与 `[sample] photolibraryd …` 行；
-   - 打开一次相册并播放一段视频后，`combined-*.log` 里出现 `[agg-head]` 与 `===== LOAD VideoDiag build=…`。
+   - `/var/mobile/Library/Logs/VideoDiag/sampler.log` 开头有 `videodiagd hello … uid=0` 和
+     `[diag] [path] … writable=1` 几行（守护进程自报身份，`uid=0` 才是 root）；
+   - 打开一次相册，90 秒内 sampler.log 出现 `[tweak] LOADED pid=… proc=MobileSlideShow`
+     （相册在运行却没有这行、反而出现 `[inject] … 注入层未上报` = tweak 没进相册）；
+   - 相册播放一段视频后，`combined-mobileslideshow.log` 里出现 `[agg-head]` 与
+     `===== LOAD VideoDiag build=…`。
 
 ## 日志位置（Filza 全部可达）
 
 ```
 /var/mobile/Library/Logs/VideoDiag/
   install.log         安装时 launchd 对本任务的理解（program 路径/state/last exit code）——排障第一站
-  daemon-stdout.log   守护进程启动诊断（pid/uid/可执行路径/三个候选基址探测）+ 非采样类事件回显
-  daemon-stderr.log   launchd 标准错误
-  sampler.log         守护进程采样（进程 PID/fd/内存、IOKit、崩溃事件、RESTART 行；2MiB 裁剪）
+  sampler.log         守护进程全部输出：启动诊断 [diag]、进程采样/RESTART、[iokit]、崩溃事件、
+                      [tweak] LOADED/心跳、[inject]、[container]；超 2MiB 裁剪
   combined-<宿主>.log 宿主进程 tweak 日志的聚合副本（mobileslideshow=相册 / xin=微信）
   snapshot-*.txt      快照（notify 或 trigger 触发时生成）
 <各容器>/Library/Logs/VideoDiag.log   tweak 原始日志（目录不存在会自动创建；不可写则退到 Library/Caches、tmp）
 ```
 
-**装好后 60 秒内应看到的三行关键证据**（都在上面这个目录里）：
-1. `daemon-stdout.log`：`videodiagd build=… start pid=…` —— 守护进程真的在跑；
-2. `sampler.log` 或 `daemon-stdout.log`：`[container] com.apple.mobileslideshow -> /var/mobile/Containers/Data/Application/<UUID>` —— 相册容器是哪个文件夹；
-3. 同处 `[tweak] LOADED pid=… proc=MobileSlideShow` —— 注入层在相册进程里就位（走 Darwin 通知，不依赖文件写入）。
+**装好后 90 秒内应看到的三行关键证据**（都在 sampler.log 里）：
+1. `videodiagd hello … uid=0 …` —— 守护进程真的在跑、而且是 root；
+2. `[diag] [path] base=/private/var/mobile … writable=1` —— 日志目录是真实路径下的这一个；
+3. `[tweak] LOADED pid=… proc=MobileSlideShow` —— 注入层在相册进程里就位（走 Darwin 通知，不依赖文件写入）。
 
-> 守护进程会把 sampler.log **镜像到所有可写候选目录**（`/private/var/mobile`、`/rootfs/var/mobile`、
-> `/var/mobile` 三者去重后的真实位置）。`daemon-stdout.log` 的 `[path]` 行会列出它选了哪个、
-> 写到了哪里——RootHide 路径映射再怎么变，都能对上。
+> build.5 及更早版本由 launchd 生成的 `daemon-stdout.log` / `daemon-stderr.log` 实际落在
+> `<jbroot>/var/mobile/Library/Logs/VideoDiag/`（jbroot 内部路径），已不再使用；build.7 起守护的
+> 启动诊断全部回放进 sampler.log，安装时会顺手清掉 jbroot 内部的那两个旧文件。
 
 ## 手动触发
 
@@ -66,11 +67,13 @@ iPhone 15 Pro / iOS 17.2.1 / RootHide：用一段时间后相册视频播不了�
 
 | 现象 | 含义 | 下一步 |
 |---|---|---|
-| 目录里只有两个空的 `daemon-*.log`，没有 `install.log` | postinst 没跑到落盘那步 | 确认包真的装上了（Sileo 已安装列表搜 videodiag）；重新安装 |
-| 有 `install.log` 但 `daemon-stdout.log` 为空 | 看安装日志里 `launchctl print` 的 `program =` 与 `last exit code`：路径没带 jbroot = exec 失败 | 把 `install.log` 全文取回分析 |
-| `daemon-stdout.log` 有 `[path]` 但 `writable=0` | 守护在跑但找不到可写目录 | 看 `[path]` 行的失败原因（mkdir failed / errno） |
-| 有 `sampler.log` 没有 `[tweak] LOADED` | 注入层没进目标进程 | 相册是系统 App 默认注入；微信需 Bootstrap App List 开注入；注销后等 60s 心跳 |
-| 有 `[tweak] LOADED` 没有 `combined-*.log` | 聚合没找到容器日志 | 看 `[container]` 行的 UUID，到该容器看 `Library/Logs`、`Library/Caches`、`tmp` 三处 |
+| 目录里只有两个空的 `daemon-*.log`，没有 `install.log` | 旧版本（build.1~6）产物；postinst 没跑到落盘那步 | 确认包真的装上了（Sileo 已安装列表搜 videodiag）；重新安装 build.7 |
+| `sampler.log` 不存在 | 守护进程没跑或找不到可写目录 | 看 `install.log` 里 `launchctl print` 的 `program =` 与 `last exit code`；再看 os_log（PC 侧 `pymobiledevice3 syslog live -m videodiagd`）里的 `[path]` 行 |
+| `sampler.log` 里 `[path] … writable=0` | 守护在跑但被沙盒挡住（`uid` 非 0 或 entitlements 未生效） | 看 hello 行的 `uid=`；把 `sampler.log` + `install.log` 取回分析 |
+| 采样行进程名是 `(null)`、同一 pid 成对出现 | build.5 及更早版本的守护缺陷（name 未赋值、观察名大小写重复） | 装 build.7 |
+| 有 `[inject] MobileSlideShow … 注入层未上报` | 相册在运行但 tweak 没进相册进程 | build.7 起 dylib 已改链 roothide substrate stub；仍出现则查 Bootstrap App List 里相册是否被关 |
+| 有 `[inject] WeChat … 注入层未上报` | 微信没开注入 | RootHide Bootstrap → App List → 微信 → 打开注入开关 → 彻底退出微信重开 |
+| 有 `[tweak] LOADED` 没有 `combined-*.log` | 聚合没找到容器日志（每 5 分钟扫一次） | 等 5 分钟；或按 `[container]` 行给出的容器路径去看 `Library/Logs`、`Library/Caches`、`tmp` 三处 |
 
 ## 复发时照做的阶梯（零安装，配合本工具）
 
@@ -97,6 +100,11 @@ iPhone 15 Pro / iOS 17.2.1 / RootHide：用一段时间后相册视频播不了�
   CI 四道闸：FAT 双切片断言、维护脚本执行位+LF、**deb 属主归一 root:wheel**
   （theos `dm.pl` 在非 root 构建环境保留构建者 uid）、**守护进程 entitlements 断言**
   （`no-sandbox` + `platform-application`）。
+- **tweak 必须链接 roothide 版 substrate stub**（`libsubstrate_roothide.tbd` +
+  `VideoDiag_LDFLAGS = -L$(THEOS_PROJECT_DIR) -lsubstrate_roothide`）。roothide 原生包不能用
+  theos 默认链接：它产出绝对路径依赖 `/Frameworks/CydiaSubstrate.framework/CydiaSubstrate`，
+  设备上不存在，dyld 直接拒载且不崩不报错（build.1~6 的注入层因此从未进入相册）。CI 断言
+  `otool -L` 含 `@loader_path/.jbroot/usr/lib/libsubstrate.dylib` 且不含 `CydiaSubstrate.framework`。
 - **守护进程必须签免沙盒 entitlements**（`videodiagd.entitlements`）。RootHide 官方文档
   [entitlements.md](https://github.com/RootHide/Developer/blob/main/entitlements.md) 原文：
   *"all binaries of jailbreak are sandboxed (containerized) by default"* —— 裸签的 jbroot
@@ -107,13 +115,18 @@ iPhone 15 Pro / iOS 17.2.1 / RootHide：用一段时间后相册视频播不了�
 
 ## 版本
 
-- 0.1.0+build.6：诊断通道可读性修复。build.5 实机：守护进程已在运行（stdout 在增长）但
-  `daemon-stdout.log` 无法被 Filza 分享/保存（launchd 以更严权限创建并持有），而它正是
-  `[path]` 路径诊断的所在。现在：守护进程启动即 `fchmod/fchown` 放开 stdout/stderr 文件、
-  自己创建的日志文件显式 0644+属主 mobile、全部启动诊断与 `[path]` 行同时写入 os_log
-  （PC 侧 `pymobiledevice3 syslog live -m ideoDiag` 可读）、postinst 安装后 chmod 两个
-  launchd 文件并把目录 `ls -l` 记入 `install.log`；修正 `[sample]` 行的 stdout 抑制判断
-  （原先因行首是时间戳而全部回显）。
+- 0.1.0+build.7：**注入层首次可加载**。build.5 实机 sampler.log 证实：守护在跑，相册
+  20:27→22:42 运行了 2 小时 14 分，注入层零上报——根因是 dylib 用了 theos 默认 substrate 链接，
+  依赖写成绝对路径 `/Frameworks/CydiaSubstrate.framework/CydiaSubstrate`（设备上不存在，dyld 拒载）。
+  改链 roothide stub（`@loader_path/.jbroot/usr/lib/libsubstrate.dylib`，与 LSTimeSeconds /
+  CallAssistPortLeak 同形），CI 加断言防回归。同版修复守护进程：进程名 `(null)`（name 字段未赋值）、
+  相册被两个观察名重复认领、IOKit 按子串误中 90 行噪声（改为四个确切类名、变化才记）、
+  launchd 把 stdout 文件落到 jbroot 内部路径（plist 去掉 StandardOutPath，启动诊断回放进
+  sampler.log）；新增 `[inject]` 行（宿主运行 90s 未收到注入层上报即点名）；ctor 改为最先上报
+  LOADED，类扫描/探针生成推迟到启动 15s 后；容器日志聚合改为按文件探测（build.5 实机相册容器
+  靠元数据没识别出来）。
+- 0.1.0+build.6：诊断通道可读性修复（已被 build.7 取代：stdout 文件在 RootHide 上由 launchd
+  改写到 jbroot 内部路径，放开权限也取不出）。
 - 0.1.0+build.5：CI 换 Apple Silicon runner（Intel + Homebrew 已不可用，build.4 因此失败）。
   RootHide 官方文档：jbroot 二进制默认带沙盒运行——这解释了 build.1"无崩溃、无日志、空 stderr"。
 - 0.1.0+build.3：注入层自动建日志目录 + 三级落点兜底（Library/Logs → Caches → tmp）；
