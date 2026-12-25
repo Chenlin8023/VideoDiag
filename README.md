@@ -127,6 +127,8 @@ iPhone 15 Pro / iOS 17.2.1 / RootHide：用一段时间后相册视频播不了�
   （clang19 只编不装，产物禁止装机）。**出包终审**：`py -3 -I tools/audit_deb.py <deb>`（Windows 直接跑；
   查属主 root/root、维护脚本 755 无 CR、双切片、substrate 必须是 jbroot 形态且不含
   `CydiaSubstrate.framework`、filter 无 QQ、launchd plist 无 StandardOutPath）。
+  再跑 `py -3 -I tools/verify_deb_content.py <deb> --expect build.N [--prev <上一版 deb>]`：查包里的
+  守护/注入层确实是这一版（版本串、新日志标记在、已删除的旧标记不在；与上一版比 tweak 的差异字节数）。
 - **改过守护进程必跑宿主自测**：`wsl -d Ubuntu-22.04 -- bash /mnt/d/WorkBudy/iOS-Tweaks/VideoDiag/tools/selftest_daemon_log.sh`。
   它把 `videodiagd.c` 里的日志核心和聚合段原样切出来在 Linux 上跑（新代码 + 递归锁 / 新代码 + 非递归锁 /
   聚合 + fd 扫描；另拿 git HEAD 的旧版做对照）。build.9 的死锁编译检查完全看不出来，是这类测试才有用。
