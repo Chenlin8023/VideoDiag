@@ -111,7 +111,11 @@ iPhone 15 Pro / iOS 17.2.1 / RootHide：用一段时间后相册视频播不了�
   LaunchDaemon 会在沙盒里运行，写不了 `/var/mobile`、读不了其他进程，且**不崩不报错**。
   这是本工作区第一个 CI 构建的 root LaunchDaemon，此前所有项目都是注入 dylib，没踩过。
 - 本地只做语法自检：`wsl -d Ubuntu-22.04 -- bash /mnt/d/WorkBudy/iOS-Tweaks/VideoDiag/build.sh`
-  （clang19 只编不装，产物禁止装机）。打包结构验证：`tools-local-pkgcheck.sh`。
+  （clang19 只编不装，产物禁止装机）。**出包终审**：`py -3 -I tools/audit_deb.py <deb>`（Windows 直接跑；
+  查属主 root/root、维护脚本 755 无 CR、双切片、substrate 必须是 jbroot 形态且不含
+  `CydiaSubstrate.framework`、filter 无 QQ、launchd plist 无 StandardOutPath）。
+- CI 首跑若被平台取消（annotation `The job was not acquired by Runner of type hosted`，arm64 机
+  排队 15 分钟无空闲），不是代码问题：`gh run rerun <run-id>` 重跑。
 
 ## 版本
 
