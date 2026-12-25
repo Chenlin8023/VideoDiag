@@ -14,7 +14,7 @@ iPhone 15 Pro / iOS 17.2.1 / RootHide：用一段时间后相册视频播不了�
 | 组件 | 形态 | 作用 |
 |---|---|---|
 | `VideoDiag.dylib` | FAT arm64+arm64e，注入相册/微信/PHPicker 宿主 | 注入清单+媒体类 swizzle 溯源；PhotoKit 三类请求与 AVPlayer/AVPlayerItem/导出全程记录；故障时自证探针（VT 硬解、探针 MP4 试播、文件可读性）+ 资源快照 |
-| `videodiagd` | root LaunchDaemon（KeepAlive） | 每 30s 采样媒体守护进程 PID/fd/内存（PID 跳变=崩溃重启）；每 60s 读 IOKit 硬解/编码会话数（变化才记）；CrashReporter 新 `.ips` 监控；聚合容器日志；宿主在运行却收不到注入层上报时直接给出 `[inject]` 行；快照 |
+| `videodiagd` | root LaunchDaemon（KeepAlive） | 每 30s 采样媒体守护进程 PID/fd/内存（PID 跳变=崩溃重启）；每 60s 读 IOKit 硬解/编码会话数（变化才记）；CrashReporter 新 `.ips` 监控；聚合容器日志（并读注入宿主进程的文件描述符表，直接找出它打开的日志文件）；宿主在运行却收不到注入层上报时直接给出 `[inject]` 行；快照（附各注入层日志尾部 + 守护自身最近 400 行）；看门狗（主循环 15 分钟不推进就自杀重启，不留"静默冻结"） |
 
 **QQ 不注入**：QQ 对越狱做了屏蔽，保持其注入开关关闭，诊断只覆盖相册 + 微信。
 
@@ -25,13 +25,19 @@ iPhone 15 Pro / iOS 17.2.1 / RootHide：用一段时间后相册视频播不了�
    RootHide Bootstrap App → App List → 找到 **微信** → 打开注入开关。
    （相册是系统 App，默认注入；**QQ 不要开**。）
 3. **注销**（Respring）。
-4. **验收**（三条都在才算装好）：
+4. **验收**（四条都在才算装好）：
    - `/var/mobile/Library/Logs/VideoDiag/sampler.log` 开头有 `videodiagd hello … uid=0` 和
      `[diag] [path] … writable=1` 几行（守护进程自报身份，`uid=0` 才是 root）；
    - 打开一次相册，90 秒内 sampler.log 出现 `[tweak] LOADED pid=… proc=MobileSlideShow`
      （相册在运行却没有这行、反而出现 `[inject] … 注入层未上报` = tweak 没进相册）；
    - 相册播放一段视频后，`combined-mobileslideshow.log` 里出现 `[agg-head]` 与
-     `===== LOAD VideoDiag build=…`。
+     `===== LOAD VideoDiag build=…`；
+   - 等 5～10 分钟，sampler.log 里有 `[agg] 第 N 轮：应用容器 … 命中日志文件 … 在用的日志源 …`
+     和（相册在运行时）`[fdscan] MobileSlideShow … → 注入层日志打开在：…` 两行——
+     这是守护在"自己报告扫到了什么"，combined 文件没出现时先看这两行。
+
+> **安装 build.11 时会比平时多等半分钟左右**：旧版守护进程处在冻结状态，不响应正常的停止信号，
+> 系统要等超时后强杀它，再启动新版。属正常现象，只发生这一次。
 
 ## 日志位置（Filza 全部可达）
 
@@ -39,11 +45,16 @@ iPhone 15 Pro / iOS 17.2.1 / RootHide：用一段时间后相册视频播不了�
 /var/mobile/Library/Logs/VideoDiag/
   install.log         安装时 launchd 对本任务的理解（program 路径/state/last exit code）——排障第一站
   sampler.log         守护进程全部输出：启动诊断 [diag]、进程采样/RESTART、[iokit]、崩溃事件、
-                      [tweak] LOADED/心跳、[inject]、[container]；超 2MiB 裁剪
+                      [tweak] LOADED/心跳、[inject]、[container]、[fdscan]、[agg]；超 2MiB 裁剪到 1MiB
   combined-<宿主>.log 宿主进程 tweak 日志的聚合副本（mobileslideshow=相册 / xin=微信）
-  snapshot-*.txt      快照（notify 或 trigger 触发时生成）
+  snapshot-*.txt      快照（notify 或 trigger 触发时生成；含各注入层日志尾部 + 守护最近 400 行日志）
+  .watchdog           隐藏文件，看门狗的 24 小时重启计数——不用管
 <各容器>/Library/Logs/VideoDiag.log   tweak 原始日志（目录不存在会自动创建；不可写则退到 Library/Caches、tmp）
 ```
+
+**sampler.log 不需要手动删。** 超过 2MiB 会自动裁剪到 1MiB；就算手动删了，守护也会在下一条日志时
+自动重建，并把内存里留着的最近 400 行回放进去（文件里有一行 `[log] … 回放结束` 作分界）。
+（build.9/10 没有这个能力，而且一删就触发守护冻结——见版本史 build.11。）
 
 **装好后 90 秒内应看到的三行关键证据**（都在 sampler.log 里）：
 1. `videodiagd hello … uid=0 …` —— 守护进程真的在跑、而且是 root；
@@ -73,7 +84,9 @@ iPhone 15 Pro / iOS 17.2.1 / RootHide：用一段时间后相册视频播不了�
 | 采样行进程名是 `(null)`、同一 pid 成对出现 | build.5 及更早版本的守护缺陷（name 未赋值、观察名大小写重复） | 装 build.7 |
 | 有 `[inject] MobileSlideShow … 注入层未上报` | 相册在运行但 tweak 没进相册进程 | build.7 起 dylib 已改链 roothide substrate stub；仍出现则查 Bootstrap App List 里相册是否被关 |
 | 有 `[inject] WeChat … 注入层未上报` | 微信没开注入 | RootHide Bootstrap → App List → 微信 → 打开注入开关 → 彻底退出微信重开 |
-| 有 `[tweak] LOADED` 没有 `combined-*.log` | 聚合没找到容器日志（每 5 分钟扫一次） | 等 5 分钟；或按 `[container]` 行给出的容器路径去看 `Library/Logs`、`Library/Caches`、`tmp` 三处 |
+| 有 `[tweak] LOADED` 没有 `combined-*.log` | 先看 sampler.log 的 `[agg] 第 N 轮 …` 与 `[fdscan]` 两行 | `在用的日志源 0 个` + `进程里没有打开着的 VideoDiag.log` = 注入层没写出文件（把 `[fdscan]` 行取回）；`注入层日志打开在：<路径>` 却没有 combined = 路径不在扫描范围，把该行取回；完全没有 `[agg] 第 N 轮` 行 = 守护没在聚合，看 `[beat]` 是否还在 |
+| 只有 `snapshot-*.txt`，`sampler.log` 和 `combined-*.log` 都不出现，快照里没有"最近崩溃报告"一节 | build.9/10 守护冻结（日志锁死锁，sampler.log 被删即触发） | 装 build.11 |
+| sampler.log 里出现 `[watchdog] 主循环已 … 秒没有推进` | 守护卡死，被看门狗重启（24 小时内最多 3 次，之后只记录） | 设置 → 分析数据里取 `videodiagd-*.ips` 发回来，里面有卡死时各线程的栈 |
 
 ## 复发时照做的阶梯（零安装，配合本工具）
 
@@ -114,11 +127,28 @@ iPhone 15 Pro / iOS 17.2.1 / RootHide：用一段时间后相册视频播不了�
   （clang19 只编不装，产物禁止装机）。**出包终审**：`py -3 -I tools/audit_deb.py <deb>`（Windows 直接跑；
   查属主 root/root、维护脚本 755 无 CR、双切片、substrate 必须是 jbroot 形态且不含
   `CydiaSubstrate.framework`、filter 无 QQ、launchd plist 无 StandardOutPath）。
+- **改过守护进程必跑宿主自测**：`wsl -d Ubuntu-22.04 -- bash /mnt/d/WorkBudy/iOS-Tweaks/VideoDiag/tools/selftest_daemon_log.sh`。
+  它把 `videodiagd.c` 里的日志核心和聚合段原样切出来在 Linux 上跑（新代码 + 递归锁 / 新代码 + 非递归锁 /
+  聚合 + fd 扫描；另拿 git HEAD 的旧版做对照）。build.9 的死锁编译检查完全看不出来，是这类测试才有用。
 - CI 首跑若被平台取消（annotation `The job was not acquired by Runner of type hosted`，arm64 机
   排队 15 分钟无空闲），不是代码问题：`gh run rerun <run-id>` 重跑。
 
 ## 版本
 
+- 0.1.0+build.11：**修"sampler.log 与 combined-*.log 一直不生成"（实机 12-21～12-26 零产出）**。
+  根因是 build.9 自己引入的：为"日志被删后自动重建"加的检查，在抱着日志锁的时候又去写一行日志，
+  而写日志要再拿同一把非递归锁 → 守护在启动第一行（hello）就永久冻结，不崩、不退出、只是不再产出；
+  sampler.log 只要不在这个冻结就必现，之后每次重启同样冻结，只剩快照的前半段能写出来。
+  ① 日志函数重写：锁内只写文件、任何日志出了锁再记，锁本身换递归锁兜底；启动即创建 sampler.log；
+  每条输出核对文件还在不在（比对 inode），被删/被替换立即重建并把内存里保留的最近 400 行回放进去。
+  ② 守护自证（"没发现"也必须看得见）：每轮聚合读一遍相册/微信进程的文件描述符表，直接报出
+  注入层日志文件的真实路径（`[fdscan]` 行），并把它登记为聚合源——不再依赖"容器目录扫得到"这一个假设；
+  启动首轮 + 每小时一条 `[agg] 第 N 轮：…容器…命中…在用的日志源…` 摘要；快照附带每份注入层日志的
+  最后 12KB 与守护最近 400 行日志（sampler.log 没了也有上下文）。
+  ③ 看门狗：主循环 15 分钟不推进即 abort，由 launchd 拉起并留下带线程栈的 `videodiagd-*.ips`
+  （单调时钟计时，整机休眠不误杀；24 小时内最多 3 次）。
+  ④ 新增宿主自测 `tools/selftest_daemon_log.sh`：旧代码在本机稳定复现卡死，新代码全过。
+  注入层（VideoDiag.dylib）本版未改。
 - 0.1.0+build.10：注入层补强（build.9 微信侧日志 12-22~12-23 驱动）。① **修探针视频生成**：
   `.mp4` 路径却用 `AVFileTypeQuickTimeMovie`，每次启动 `status=3`（失败）→ 试播探针全程停用；
   改 `AVFileTypeMPEG4` 并记录 writer 错误。② **新增 `[auth]` 相册授权自报**：每次启动记一条、

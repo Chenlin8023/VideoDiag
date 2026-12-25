@@ -7,7 +7,10 @@
 //      （AppleAVD=解码 kext，AppleAVE2=编码 kext；H11ANEIn 是 NPU，别混）；
 //   3. 每 30s 扫 CrashReporter：媒体守护进程/微信/JetsamEvent 新 .ips 即记事件；
 //   4. 每 300s 聚合宿主进程容器里的 VideoDiag.log 到统一目录（Filza 取数通道）；
-//   5. notify(com.chenlin8023.videodiag.snapshot) 或 trigger 文件 → 立即出快照。
+//      扫描容器之外，再读注入宿主进程的文件描述符表，直接找出它实际打开的日志文件路径；
+//   5. notify(com.chenlin8023.videodiag.snapshot) 或 trigger 文件 → 立即出快照
+//      （附带各注入层日志尾部 + 守护自身最近日志）；
+//   6. 看门狗：主循环 15 分钟不推进 = 卡死 → abort，由 launchd KeepAlive 拉起并留下线程栈。
 //
 //  自描述（build.1 教训：RootHide 上"日志目录只有两个空的 launchd 文件"无从判读）：
 //   - 启动即打印 pid/uid/可执行路径/工作目录 + 三个候选基址的探测结果；
@@ -34,6 +37,7 @@
 #include <sys/sysctl.h>
 #include <sys/mount.h>
 #include <sys/resource.h>
+#include <fcntl.h>
 #include <dispatch/dispatch.h>
 #include <notify.h>
 #include <os/log.h>
@@ -49,6 +53,9 @@ extern int proc_pidinfo(int pid, int flavor, uint64_t arg, void *buffer, int buf
 extern int proc_pid_rusage(int pid, int flavor, void *buffer);
 #ifndef PROC_PIDLISTFDS
 #define PROC_PIDLISTFDS 1
+#endif
+#ifndef PROC_PIDFDVNODEPATHINFO
+#define PROC_PIDFDVNODEPATHINFO 3
 #endif
 
 #define VD_STR2(x) #x
@@ -68,6 +75,12 @@ extern int proc_pid_rusage(int pid, int flavor, void *buffer);
 #define VD_ROTATE_KEEP  (1024 * 1024)
 #define VD_HIST        120
 #define VD_MAX_BASES   6
+#define VD_RING        400            // 内存里保留的最近日志行数（快照 / 文件重建回放用）
+#define VD_RING_LINE   768
+#define VD_WATCHDOG_SEC 900           // 主循环这么久（单调时钟）不推进 = 卡死
+#define VD_WATCHDOG_MAX 3             // 24 小时内最多 abort 这么多次（防必现卡死刷崩溃报告）
+#define VD_FDVI_BUF    (16 * 1024)    // proc_pidinfo(PROC_PIDFDVNODEPATHINFO) 缓冲区（结构体约 5~6KB，留余量）
+#define VD_TAIL_BYTES  (12 * 1024)    // 快照里每份注入层日志附带的尾部长度
 
 struct basedir {
     char base[420];      // 探测时用的基址字符串
@@ -80,7 +93,10 @@ struct basedir {
 static struct basedir g_bases[VD_MAX_BASES];
 static int g_nbase = 0;
 static char g_mobile[512] = "/var/mobile";   // 选定的真实基址（容器/CrashReporter 用）
-static pthread_mutex_t g_log_mutex = PTHREAD_MUTEX_INITIALIZER;
+// 两把锁都是递归锁（main() 最先初始化）。build.9 实机事故：vd_emit 抱着非递归的日志锁调 vd_log，
+// 同一线程再次加锁 → 永久睡死且不放锁，守护冻结 5 天零产出。现在锁内不再记日志，递归属性只做兜底。
+static pthread_mutex_t g_log_mutex;
+static pthread_mutex_t g_agg_mutex;   // 聚合源表 g_offsets：主循环与快照线程都会访问
 static volatile int g_run = 1;
 
 // ------------------------------------------------------------------ 观察名单
@@ -167,13 +183,22 @@ static int vd_count_dir(const char *path) {
     return n;
 }
 
+static void vd_init_recursive(pthread_mutex_t *m) {
+    pthread_mutexattr_t a;
+    pthread_mutexattr_init(&a);
+    pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(m, &a);
+    pthread_mutexattr_destroy(&a);
+}
+
 static int vd_body_has_tag(const char *line, const char *tag);   // 定义在路径自描述一节之前
-static void vd_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));   // 定义在 vd_emit 之后，emit 内要用
 
 static void vd_open_logfile(struct basedir *b) {
     char path[768];
     snprintf(path, sizeof(path), "%s/sampler.log", b->logdir);
     if (b->fp) { fclose(b->fp); b->fp = NULL; }
+    // 目录被整个删掉也能重建；建出来的目录归还给 mobile，Filza 才进得去、删得掉
+    if (vd_mkdir_p(b->logdir) == 0) chown(b->logdir, 501, 501);
     // 超限则裁剪留尾部
     struct stat st;
     if (stat(path, &st) == 0 && st.st_size > VD_ROTATE_BYTES) {
@@ -196,37 +221,90 @@ static void vd_open_logfile(struct basedir *b) {
     if (b->fp) { chmod(path, 0644); chown(path, 501, 501); }   // Filza 可读可取
 }
 
+// 内存环形缓冲：最近 VD_RING 行日志。sampler.log 被删/没生成时，快照里仍有守护的近期上下文，
+// 文件重建时也回放进去。
+static char g_ring[VD_RING][VD_RING_LINE];
+static int g_ring_n = 0, g_ring_head = 0;   // head = 下一个写入位置
+
+static void vd_ring_push(const char *line) {   // 调用方持 g_log_mutex
+    snprintf(g_ring[g_ring_head], VD_RING_LINE, "%s", line);
+    g_ring_head = (g_ring_head + 1) % VD_RING;
+    if (g_ring_n < VD_RING) g_ring_n++;
+}
+
+// stdout + os_log，不碰日志文件、不加锁（重建提示、看门狗用）
+static void vd_note(const char *msg) {
+    fputs(msg, stdout);
+    fputc('\n', stdout);
+    fflush(stdout);
+    os_log(OS_LOG_DEFAULT, "videodiagd %{public}s", msg);
+}
+
+// sampler.log 还是不是我们打开的那个文件。Filza 删掉文件后句柄仍指向已 unlink 的 inode，
+// 守护会一直往"不存在的文件"里写（build.8 实机）。按设备号 + inode 比对，删除/替换都算没了。
+// 调用方保证 b->fp 非空、且持 g_log_mutex。
+static int vd_logfile_gone(struct basedir *b) {
+    char path[768];
+    snprintf(path, sizeof(path), "%s/sampler.log", b->logdir);
+    struct stat onDisk, held;
+    if (stat(path, &onDisk) != 0) return 1;
+    if (fstat(fileno(b->fp), &held) != 0) return 1;
+    return !(onDisk.st_dev == held.st_dev && onDisk.st_ino == held.st_ino);
+}
+
+// 文件重建后把环形缓冲回放进去：新文件不是从零开始，删文件之前的上下文还在
+// （调用方持 g_log_mutex；只写这个文件，不再产生新日志行）
+static void vd_logfile_replay(struct basedir *b) {
+    if (!b->fp || g_ring_n == 0) return;
+    fprintf(b->fp, "[%ld up=%.1f] [log] sampler.log 此前不在磁盘上（被删除/替换）。以下是内存里保留的最近 %d 行：\n",
+        (long)time(NULL), vd_uptime(), g_ring_n);
+    for (int i = 0; i < g_ring_n; i++)
+        fprintf(b->fp, "%s\n", g_ring[(g_ring_head - g_ring_n + i + VD_RING) % VD_RING]);
+    fprintf(b->fp, "[%ld up=%.1f] [log] 回放结束，以下恢复实时输出\n", (long)time(NULL), vd_uptime());
+    fflush(b->fp);
+}
+
 static long g_emit_count = 0;
 
 static void vd_emit(const char *line) {
     // stdout 只回显非高频行（[sample] 已限频；行首是 "[ts up=..]"，要看行体）
     if (!vd_body_has_tag(line, "[sample]")) { fputs(line, stdout); fputc('\n', stdout); fflush(stdout); }
     os_log(OS_LOG_DEFAULT, "videodiagd %{public}s", line);
+    // build.9 的致命缺陷：锁内发现 sampler.log 没了就调 vd_log("…重建…")，而 vd_log → vd_emit 要再拿
+    // 同一把非递归锁 → 当前线程抱着锁永久睡死，其余线程写日志全部跟着挂。sampler.log 只要不存在，
+    // 守护一启动在 hello 行就冻结：不采样、不聚合，只剩快照的前半段能写出来。
+    // 规矩：锁内只写文件，任何日志一律出了锁再记。
+    int rebuilt = 0;
     pthread_mutex_lock(&g_log_mutex);
-    long ec = ++g_emit_count;
+    g_emit_count++;
     for (int i = 0; i < g_nbase; i++) {
-        // 每 60 条检查一次文件是否还在：Filza 删掉 sampler.log 后句柄仍指向已 unlink 的
-        // inode，守护会一直写不存在的文件直到重启（build.8 实机教训）——这里自动重建
-        if ((ec % 60) == 0 || !g_bases[i].fp) {
-            char path[768];
-            snprintf(path, sizeof(path), "%s/sampler.log", g_bases[i].logdir);
-            if (access(path, F_OK) != 0) {
-                vd_mkdir_p(g_bases[i].logdir);
-                if (g_bases[i].fp) { fclose(g_bases[i].fp); g_bases[i].fp = NULL; }
-                vd_log("[log] sampler.log 消失（被删除？），重建于 %s", path);
-            }
+        struct basedir *b = &g_bases[i];
+        // 每条输出都核对文件还在不在（比对 inode）：被 Filza 删除/替换就立即重建
+        int was_open = (b->fp != NULL);
+        if (!b->fp || vd_logfile_gone(b)) {
+            vd_open_logfile(b);
+            if (b->fp && was_open) { vd_logfile_replay(b); rebuilt++; }
         }
-        if (!g_bases[i].fp) vd_open_logfile(&g_bases[i]);
-        if (!g_bases[i].fp) continue;
-        fseek(g_bases[i].fp, 0, SEEK_END);
-        if (ftell(g_bases[i].fp) > VD_ROTATE_BYTES) {
-            vd_open_logfile(&g_bases[i]);   // 重开时执行裁剪
-            if (!g_bases[i].fp) continue;
+        if (!b->fp) continue;
+        fseek(b->fp, 0, SEEK_END);
+        if (ftell(b->fp) > VD_ROTATE_BYTES) {
+            vd_open_logfile(b);   // 重开时执行裁剪
+            if (!b->fp) continue;
+            fseek(b->fp, 0, SEEK_END);
         }
-        fprintf(g_bases[i].fp, "%s\n", line);
-        fflush(g_bases[i].fp);
+        fprintf(b->fp, "%s\n", line);
+        fflush(b->fp);
     }
+    // 当前行最后才入缓冲：重建时回放的是"这一行之前"的最近 400 行，当前行随后只写一次
+    int kept = g_ring_n;
+    vd_ring_push(line);
     pthread_mutex_unlock(&g_log_mutex);
+    if (rebuilt) {
+        char msg[300];
+        snprintf(msg, sizeof(msg), "[log] sampler.log 不在磁盘上（被删除/替换），已重建并回放内存里保留的最近 %d 行",
+            kept);
+        vd_note(msg);
+    }
 }
 
 static void vd_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -544,14 +622,17 @@ static const char *g_target_bundles[] = {
 };
 
 struct agg_off {
-    char key[128];      // "A:<uuid>" 普通容器 / "P:<uuid>" 扩展容器
-    char bundle[128];   // 宿主 bundle id（来自容器元数据或 tweak 日志头）
+    char key[544];      // "A:<uuid>" 普通容器 / "P:<uuid>" 扩展容器 / "F:<path>" fd 扫描发现
+    char bundle[128];   // 宿主 bundle id（来自容器元数据、tweak 日志头或宿主进程名）
     char src[512];      // 日志文件完整路径
     long off;
+    int seen_round;     // 最近一次确认文件还在的聚合轮次（g_agg_round）
+    int gone_logged;    // "文件消失"只记一次；文件重新出现时清零
     struct agg_off *next;
 };
 static struct agg_off *g_offsets;
 static int vd_agg_fail_count = 0;
+static int g_agg_round = 0;
 
 static struct agg_off *vd_offset_slot(const char *key) {
     struct agg_off *o = g_offsets;
@@ -605,8 +686,186 @@ static void vd_bundle_for_container(const char *dir, char *out, size_t outsz) {
     }
 }
 
+// 同一日志文件只登记一个聚合源（容器扫描与 fd 扫描可能先后命中同一个文件）
+static struct agg_off *vd_agg_lookup_src(const char *src) {
+    for (struct agg_off *o = g_offsets; o; o = o->next)
+        if (o->src[0] && strcmp(o->src, src) == 0) return o;
+    return NULL;
+}
+
+static void vd_agg_shortname(const struct agg_off *slot, char *out, size_t outsz) {
+    const char *dot = strrchr(slot->bundle, '.');
+    snprintf(out, outsz, "%s", slot->bundle[0] ? (dot ? dot + 1 : slot->bundle) : "unknown");
+    for (char *q = out; *q; q++)   // UUID 一类的宿主名里可能带括号，文件名只留安全字符
+        if (!isalnum((unsigned char)*q) && *q != '-' && *q != '_') *q = '_';
+}
+
+// 把 slot->src 里 slot->off 之后的新字节追加到 combined-<短名>.log（调用方持 g_agg_mutex）
+static void vd_agg_pull(struct agg_off *slot, size_t srcsize, const char *contname) {
+    if (srcsize == 0) return;
+    long off = slot->off;
+    if ((long)srcsize < off) {
+        vd_log("[agg] %s 日志被裁剪（rotate），重读全量", slot->bundle);
+        off = 0;
+    }
+    if ((long)srcsize == off) return;
+    FILE *src = fopen(slot->src, "rb");
+    if (!src) {
+        vd_log("[agg] %s 日志打不开 errno=%d：%s", slot->bundle, errno, slot->src);
+        return;
+    }
+    char shortn[64], outp[820];
+    vd_agg_shortname(slot, shortn, sizeof(shortn));
+    snprintf(outp, sizeof(outp), "%s/combined-%s.log", g_bases[0].logdir, shortn);
+    FILE *dst = fopen(outp, "a");
+    if (!dst) {
+        fclose(src);
+        vd_log("[agg] %s 写不了 %s errno=%d", slot->bundle, outp, errno);
+        return;
+    }
+    if (off == 0) {
+        char first[512];
+        first[0] = 0;
+        if (!fgets(first, sizeof(first), src)) first[0] = 0;   // 读不到首行也无妨，聚合照常
+        char *nl = strchr(first, '\n');
+        if (nl) *nl = 0;
+        fprintf(dst, "[agg-head] bundle=%s container=%s src=%s\n    %s\n",
+            slot->bundle, contname, slot->src, first);
+        vd_log("[agg] %s 日志从头聚合 → %s", slot->bundle, outp);
+    }
+    fseek(src, off, SEEK_SET);
+    char buf[65536];
+    size_t rn;
+    long copied = 0;
+    while ((rn = fread(buf, 1, sizeof(buf), src)) > 0) {
+        fwrite(buf, 1, rn, dst);
+        copied += (long)rn;
+    }
+    slot->off = off + copied;
+    fclose(dst);
+    fclose(src);
+}
+
+// ------------------------------------------------------ 4a) 按文件描述符找日志
+// 容器扫描之外的第二条路：直接问内核"注入宿主进程打开着的文件里有没有 VideoDiag.log、路径是什么"
+// （build.8~10 实机：combined-mobileslideshow.log 一直没出现，相册侧日志到底在哪没有证据）。
+// proc_pidinfo(PROC_PIDLISTFDS) 列 fd，proc_pidinfo(PROC_PIDFDVNODEPATHINFO) 取每个 fd 的 vnode 路径。
+// 后者的结构体布局随内核版本变过（路径在 vi_path[MAXPATHLEN]，位于 vnode_info 末尾），这里不依赖布局：
+// 缓冲区给足、清零，调用后在返回的字节里逐个看 NUL 分隔的串——以 '/' 开头且以 "/VideoDiag.log"
+// 结尾的是目标；其中最长的一个留作"路径样本"（验证解析是否正确）。
+
+struct fdscan { int nfd; int npath; char path[1024]; char sample[512]; };
+struct vd_fdinfo { int32_t fd; uint32_t type; };   // struct proc_fdinfo；type 0 = vnode（文件）
+
+static int vd_fd_scan_pid(int pid, struct fdscan *out) {
+    memset(out, 0, sizeof(*out));
+    int bytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, NULL, 0);
+    if (bytes <= 0) return -1;
+    int cap = bytes / 8 + 32;
+    struct vd_fdinfo *fds = (struct vd_fdinfo *)calloc((size_t)cap, sizeof(struct vd_fdinfo));
+    uint8_t *buf = (uint8_t *)malloc(VD_FDVI_BUF);
+    if (!fds || !buf) { free(fds); free(buf); errno = ENOMEM; return -1; }
+    int got = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, fds, cap * (int)sizeof(struct vd_fdinfo));
+    if (got < 0) got = 0;
+    got /= (int)sizeof(struct vd_fdinfo);
+    out->nfd = got;
+    size_t best = 0;
+    for (int i = 0; i < got; i++) {
+        if (fds[i].type != 0) continue;   // socket/pipe 等没有文件路径
+        memset(buf, 0, VD_FDVI_BUF);
+        int ret = proc_pidinfo(pid, PROC_PIDFDVNODEPATHINFO, (uint64_t)fds[i].fd, buf, VD_FDVI_BUF);
+        if (ret <= 0) continue;
+        if (ret > VD_FDVI_BUF) ret = VD_FDVI_BUF;
+        out->npath++;
+        for (size_t s = 0; s < (size_t)ret; ) {
+            while (s < (size_t)ret && buf[s] == 0) s++;
+            size_t e = s;
+            while (e < (size_t)ret && buf[e] != 0) e++;
+            if (e >= (size_t)ret) break;   // 顶到缓冲区末尾都没有 NUL = 被截断，不算完整的串
+            size_t len = e - s;
+            if (len > 0 && buf[s] == '/') {
+                const char *t = (const char *)buf + s;
+                if (!out->path[0] && len >= 14 && strcmp(t + len - 14, "/VideoDiag.log") == 0)
+                    snprintf(out->path, sizeof(out->path), "%.*s", (int)len, t);
+                if (len > best && len < sizeof(out->sample)) {
+                    memcpy(out->sample, t, len + 1);
+                    best = len;
+                }
+            }
+            s = e + 1;
+        }
+    }
+    free(buf);
+    free(fds);
+    return 0;
+}
+
+static const char *vd_host_bundle(const char *name) {
+    if (strcmp(name, "MobileSlideShow") == 0) return "com.apple.mobileslideshow";
+    if (strcmp(name, "WeChat") == 0) return "com.tencent.xin";
+    return "unknown";
+}
+
+// fd 扫描发现的日志登记为聚合源（调用方持 g_agg_mutex）
+static void vd_agg_add_fd_source(const char *bundle, const char *path) {
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return;
+    struct agg_off *slot = vd_agg_lookup_src(path);
+    if (!slot) {
+        char key[600];
+        snprintf(key, sizeof(key), "F:%s", path);
+        slot = vd_offset_slot(key);
+        if (!slot) return;
+        snprintf(slot->src, sizeof(slot->src), "%s", path);
+        snprintf(slot->bundle, sizeof(slot->bundle), "%s", bundle);
+        vd_log("[container] %s -> %s（fd 扫描发现：注入宿主进程正打开着的日志文件）", bundle, path);
+    }
+    slot->seen_round = g_agg_round;
+    slot->gone_logged = 0;
+    vd_agg_pull(slot, (size_t)st.st_size, "fd");
+}
+
+// 注入宿主的 fd 扫描结果；只在"结论变了"时记一行（pid 变、找到/没找到变）
+struct hostscan { int pid; int resolvable; int logged; char path[1024]; };
+static struct hostscan g_hscan[NWATCH];
+
+static void vd_scan_host_fds(void) {   // 调用方持 g_agg_mutex
+    for (int w = 0; w < NWATCH; w++) {
+        if (!vd_is_inject_host(w)) continue;
+        int pid = g_w[w].last_pid;
+        if (pid <= 0) continue;
+        struct hostscan *hs = &g_hscan[w];
+        struct fdscan fs;
+        if (vd_fd_scan_pid(pid, &fs) != 0) {
+            if (!hs->logged || hs->pid != pid) {
+                hs->logged = 1; hs->pid = pid; hs->resolvable = -1; hs->path[0] = 0;
+                vd_log("[fdscan] %s pid=%d 读不到文件描述符表 errno=%d（proc_pidinfo）", g_watch[w], pid, errno);
+            }
+            continue;
+        }
+        int resolvable = (fs.npath > 0);
+        if (!hs->logged || hs->pid != pid || hs->resolvable != resolvable || strcmp(hs->path, fs.path) != 0) {
+            hs->logged = 1; hs->pid = pid; hs->resolvable = resolvable;
+            memcpy(hs->path, fs.path, sizeof(hs->path));
+            if (fs.path[0]) {
+                vd_log("[fdscan] %s pid=%d fds=%d 有路径的文件=%d → 注入层日志打开在：%s",
+                    g_watch[w], pid, fs.nfd, fs.npath, fs.path);
+            } else {
+                vd_log("[fdscan] %s pid=%d fds=%d 有路径的文件=%d → 进程里没有打开着的 VideoDiag.log%s%s%s",
+                    g_watch[w], pid, fs.nfd, fs.npath,
+                    resolvable ? "（注入层没加载，或三处落点都写不进去）" : "（路径一条都解析不出来，此项无结论）",
+                    fs.sample[0] ? "；路径样本：" : "", fs.sample);
+            }
+        }
+        if (fs.path[0]) vd_agg_add_fd_source(vd_host_bundle(g_watch[w]), fs.path);
+    }
+}
+
 static void vd_aggregate_logs(void) {
     if (g_nbase == 0) return;
+    pthread_mutex_lock(&g_agg_mutex);
+    g_agg_round++;
+    int ncont[2] = { 0, 0 }, nhit = 0;
     for (int r = 0; g_agg_roots[r]; r++) {
         char root[760];
         snprintf(root, sizeof(root), "%s/%s", g_mobile, g_agg_roots[r]);
@@ -623,6 +882,7 @@ static void vd_aggregate_logs(void) {
             snprintf(dir, sizeof(dir), "%s/%s", root, e->d_name);
             struct stat st;
             if (stat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+            ncont[r]++;
 
             // 直接按三个落点探测日志文件：有文件才算命中，不依赖容器元数据可读
             char logp[1200];
@@ -632,11 +892,16 @@ static void vd_aggregate_logs(void) {
                 if (stat(logp, &st) == 0 && S_ISREG(st.st_mode)) have = 1;
             }
             if (!have) continue;
+            nhit++;
 
-            char key[128];
-            snprintf(key, sizeof(key), "%c:%s", r == 0 ? 'A' : 'P', e->d_name);
-            struct agg_off *slot = vd_offset_slot(key);
-            if (!slot) break;
+            struct agg_off *slot = vd_agg_lookup_src(logp);
+            if (!slot) {
+                char key[128];
+                snprintf(key, sizeof(key), "%c:%s", r == 0 ? 'A' : 'P', e->d_name);
+                slot = vd_offset_slot(key);
+                if (!slot) break;
+                snprintf(slot->src, sizeof(slot->src), "%s", logp);
+            }
             if (!slot->bundle[0]) {
                 char bundle[128];
                 vd_bundle_for_container(dir, bundle, sizeof(bundle));
@@ -648,50 +913,43 @@ static void vd_aggregate_logs(void) {
                     vd_log("[container] 未识别宿主（日志头无 bundle=） -> %s", dir);
                 }
             }
-
-            if (st.st_size == 0) continue;
-            long off = slot->off;
-            if (st.st_size < off) {
-                vd_log("[agg] %s 日志被裁剪（rotate），重读全量", slot->bundle);
-                off = 0;
-            }
-            if (st.st_size == off) continue;
-            FILE *src = fopen(logp, "rb");
-            if (!src) continue;
-            char shortn[64];
-            const char *dot = strrchr(slot->bundle, '.');
-            snprintf(shortn, sizeof(shortn), "%s", dot ? dot + 1 : slot->bundle);
-            for (char *q = shortn; *q; q++)   // UUID 一类的宿主名里可能带括号，文件名只留安全字符
-                if (!isalnum((unsigned char)*q) && *q != '-' && *q != '_') *q = '_';
-            char outp[820];
-            snprintf(outp, sizeof(outp), "%s/combined-%s.log", g_bases[0].logdir, shortn);
-            FILE *dst = fopen(outp, "a");
-            if (!dst) { fclose(src); continue; }
-            if (off == 0) {
-                char first[512];
-                first[0] = 0;
-                if (fgets(first, sizeof(first), src)) {
-                    char *nl = strchr(first, '\n');
-                    if (nl) *nl = 0;
-                    fprintf(dst, "[agg-head] bundle=%s container=%s src=%s\n    %s\n",
-                        slot->bundle, e->d_name, logp, first);
-                }
-                vd_log("[agg] %s 新发现日志 → %s", slot->bundle, outp);
-            }
-            fseek(src, off, SEEK_SET);
-            char buf[65536];
-            size_t rn;
-            long copied = 0;
-            while ((rn = fread(buf, 1, sizeof(buf), src)) > 0) {
-                fwrite(buf, 1, rn, dst);
-                copied += (long)rn;
-            }
-            slot->off = off + copied;
-            fclose(dst);
-            fclose(src);
+            slot->seen_round = g_agg_round;
+            slot->gone_logged = 0;
+            vd_agg_pull(slot, (size_t)st.st_size, e->d_name);
         }
         closedir(d);
     }
+    vd_scan_host_fds();
+
+    // 已登记的日志源消失（App 卸载 / 文件被删 / 宿主退出后 fd 扫描不再命中）只记一次，再出现时从头聚合
+    for (struct agg_off *o = g_offsets; o; o = o->next) {
+        if (o->seen_round == g_agg_round || o->gone_logged) continue;
+        o->gone_logged = 1;
+        o->off = 0;
+        vd_log("[agg] %s 日志文件已不存在：%s（再出现时从头聚合）", o->bundle, o->src);
+    }
+
+    // 启动首轮 + 之后每小时一条：扫了多少容器、发现几个日志——"没发现"也必须看得见，
+    // 否则 combined-*.log 不出现时无从区分"守护没在跑"和"注入层没写出文件"
+    if (g_agg_round == 1 || g_agg_round % 12 == 0) {
+        char list[1024];
+        list[0] = 0;
+        size_t used = 0;
+        int n = 0;
+        for (struct agg_off *o = g_offsets; o; o = o->next) {
+            if (o->seen_round != g_agg_round) continue;
+            struct stat st;
+            n++;
+            int w = snprintf(list + used, sizeof(list) - used, " %s(%ldB)",
+                o->bundle, (stat(o->src, &st) == 0) ? (long)st.st_size : -1L);
+            if (w < 0 || (size_t)w >= sizeof(list) - used) break;
+            used += (size_t)w;
+        }
+        vd_log("[agg] 第 %d 轮：应用容器 %d + 扩展容器 %d，命中日志文件 %d，在用的日志源 %d 个%s%s",
+            g_agg_round, ncont[0], ncont[1], nhit, n,
+            n ? "：" : "（注入层没写出日志文件，或落点不在扫描范围）", n ? list : "");
+    }
+    pthread_mutex_unlock(&g_agg_mutex);
 }
 
 // ------------------------------------------- 4b) tweak 侧"我已注入"/心跳通知
@@ -749,6 +1007,7 @@ static void vd_snapshot(const char *why) {
     fclose(f);
     vd_log("[snapshot] %s (%s)", path, why);
     vd_iokit_counts();   // 结果进 sampler.log / stdout 的 [iokit] 行
+    vd_aggregate_logs(); // 顺手把注入层日志拉到最新：下面要附日志尾部，combined-*.log 也同步刷新
 
     // 最近崩溃报告（mtime 倒序 30 条），纯 C 遍历，不依赖 shell
     FILE *g = fopen(path, "a");
@@ -786,7 +1045,104 @@ static void vd_snapshot(const char *why) {
     struct statfs sfs;
     if (statfs(g_mobile, &sfs) == 0)
         fprintf(g, "\ndisk free=%.1fGB\n", (double)sfs.f_bavail * (double)sfs.f_bsize / 1073741824.0);
+
+    // 已发现的注入层日志各附尾部：只取回这一份快照，也能看到注入层最近写了什么
+    pthread_mutex_lock(&g_agg_mutex);
+    fprintf(g, "\n== 注入层日志（每份附最后 %dKB；完整版在 combined-*.log） ==\n", VD_TAIL_BYTES / 1024);
+    if (!g_offsets) fprintf(g, "（没有发现任何注入层日志文件）\n");
+    for (struct agg_off *o = g_offsets; o; o = o->next) {
+        struct stat st;
+        if (stat(o->src, &st) != 0 || !S_ISREG(st.st_mode)) {
+            fprintf(g, "\n-- %s  %s（文件已不存在）\n", o->bundle, o->src);
+            continue;
+        }
+        fprintf(g, "\n-- %s  %s  size=%ld\n", o->bundle, o->src, (long)st.st_size);
+        FILE *sf = fopen(o->src, "rb");
+        if (!sf) { fprintf(g, "   (打开失败 errno=%d)\n", errno); continue; }
+        long from = ((long)st.st_size > VD_TAIL_BYTES) ? (long)st.st_size - VD_TAIL_BYTES : 0;
+        if (from > 0) { fseek(sf, from, SEEK_SET); fprintf(g, "…（前面省略）\n"); }
+        char buf[16384];
+        size_t rn;
+        while ((rn = fread(buf, 1, sizeof(buf), sf)) > 0) fwrite(buf, 1, rn, g);
+        fclose(sf);
+    }
+    pthread_mutex_unlock(&g_agg_mutex);
+
+    // 守护自身最近日志：sampler.log 没生成/被删时，这里仍留着上下文
+    fprintf(g, "\n== 守护日志最近 %d 行（内存环形缓冲） ==\n", g_ring_n);
+    pthread_mutex_lock(&g_log_mutex);
+    for (int i = 0; i < g_ring_n; i++)
+        fprintf(g, "%s\n", g_ring[(g_ring_head - g_ring_n + i + VD_RING) % VD_RING]);
+    pthread_mutex_unlock(&g_log_mutex);
     fclose(g);
+}
+
+// ------------------------------------------------------------- 6) 看门狗
+
+// build.9 实机事故：一行递归加锁让守护冻结 5 天，外部没有任何征兆（不崩、不退出、只是不再产出）。
+// 主循环每轮刷新 g_loop_beat_ms；看门狗线程发现它 VD_WATCHDOG_SEC 没动就 abort —— launchd KeepAlive
+// 拉起新进程，崩溃报告里留着卡死时各线程的栈。用单调时钟：设备整机休眠时它不走，不会误杀。
+static volatile uint64_t g_loop_beat_ms = 0;
+static int g_watchdog_armed = 1;
+
+static uint64_t vd_now_ms(void) { return (uint64_t)(vd_mono() * 1000.0); }
+
+// 节流计数文件 <logdir>/.watchdog（内容 "<次数> <墙钟秒>"）：24 小时内最多 abort VD_WATCHDOG_MAX 次，
+// 防止"必现卡死 → 重启 → 再卡死"把崩溃报告刷满。bump=0 只读当前计数；bump=1 计数加一并写回。
+static int vd_watchdog_count(int bump) {
+    if (g_nbase <= 0) return 0;
+    char path[800];
+    snprintf(path, sizeof(path), "%s/.watchdog", g_bases[0].logdir);
+    long now = (long)time(NULL);
+    int cnt = 0;
+    long ts = 0;
+    FILE *f = fopen(path, "r");
+    if (f) {
+        if (fscanf(f, "%d %ld", &cnt, &ts) != 2) { cnt = 0; ts = 0; }
+        fclose(f);
+    }
+    if (now - ts > 86400 || now < ts) cnt = 0;
+    if (bump) {
+        cnt++;
+        f = fopen(path, "w");
+        if (f) { fprintf(f, "%d %ld\n", cnt, now); fclose(f); }
+    }
+    return cnt;
+}
+
+static void *vd_watchdog(void *arg) {
+    (void)arg;
+    uint64_t start = vd_now_ms(), last_report = 0;
+    while (g_run) {
+        sleep(60);
+        uint64_t now = vd_now_ms();
+        uint64_t beat = __atomic_load_n(&g_loop_beat_ms, __ATOMIC_RELAXED);
+        uint64_t idle = now - (beat ? beat : start);
+        if (idle < (uint64_t)VD_WATCHDOG_SEC * 1000 || now - last_report < (uint64_t)VD_WATCHDOG_SEC * 1000) continue;
+        last_report = now;
+        char msg[400];
+        snprintf(msg, sizeof(msg), "[%ld up=%.1f] [watchdog] 主循环已 %.0f 秒没有推进（卡死）%s",
+            (long)time(NULL), vd_uptime(), (double)idle / 1000.0,
+            g_watchdog_armed ? "，abort 交由 launchd 重启；videodiagd-*.ips 里有各线程的栈。"
+                             : "；24 小时内重启次数已达上限，本次只记录不重启。");
+        // 不走 vd_log、不碰日志锁：卡死的可能正是它。直接往 sampler.log 追加一行。
+        for (int i = 0; i < g_nbase; i++) {
+            char path[800];
+            snprintf(path, sizeof(path), "%s/sampler.log", g_bases[i].logdir);
+            int fd = open(path, O_WRONLY | O_APPEND | O_CREAT, 0644);
+            if (fd >= 0) {
+                (void)!write(fd, msg, strlen(msg));
+                (void)!write(fd, "\n", 1);
+                close(fd);
+            }
+        }
+        vd_note(msg);
+        if (!g_watchdog_armed) continue;
+        vd_watchdog_count(1);
+        sleep(2);   // 让 os_log 落盘
+        abort();
+    }
+    return NULL;
 }
 
 // ------------------------------------------------------------------- main
@@ -798,6 +1154,9 @@ int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
     umask(022);   // 自己建的日志文件 0644（launchd 的 umask 可能是 077）
+    // 两把锁最先初始化成递归锁（必须早于任何一条 vd_log）
+    vd_init_recursive(&g_log_mutex);
+    vd_init_recursive(&g_agg_mutex);
     // 观察槽位的 name 必须先赋值（build.5 实机：漏了这一步，采样行进程名全是 (null)）
     for (int w = 0; w < NWATCH; w++) g_w[w].name = g_watch[w];
     // launchd 建的 daemon-std*.log 普通用户读不出（build.5 实机：Filza 分享/保存都失败）→ 立刻放开
@@ -835,6 +1194,8 @@ int main(int argc, char **argv) {
         chmod(g_bases[i].logdir, 0755);
         chown(g_bases[i].logdir, 501, 501);
     }
+    // 启动即创建 sampler.log：hello 行必须落进文件，而不是等第一条日志顺带打开
+    for (int i = 0; i < g_nbase; i++) vd_open_logfile(&g_bases[i]);
 
     vd_log("===== videodiagd hello build=" VD_STR(VD_BUILD) " pid=%d uid=%d euid=%d mobile=%s =====",
         getpid(), getuid(), geteuid(), g_mobile);
@@ -869,6 +1230,15 @@ int main(int argc, char **argv) {
     else
         vd_log("[notify] 已监听 tweak 加载/心跳通知（注入层就位会在这里出现 [tweak] LOADED）");
 
+    // 看门狗：24 小时内已因卡死重启达上限的，本次只记录不 abort
+    int wc = vd_watchdog_count(0);
+    g_watchdog_armed = (wc < VD_WATCHDOG_MAX);
+    vd_log("[watchdog] 主循环 %d 秒不推进即 abort 交 launchd 重启（24 小时内已因此重启 %d 次%s）",
+        VD_WATCHDOG_SEC, wc, g_watchdog_armed ? "" : "，已达上限，本次只记录");
+    pthread_t wid;
+    if (pthread_create(&wid, NULL, vd_watchdog, NULL) == 0) pthread_detach(wid);
+    else vd_log("[watchdog] 线程创建失败 errno=%d（无看门狗，其余功能不受影响）", errno);
+
     double t0 = vd_mono();
     double next_iokit = t0 + 5, next_agg = t0 + 10, now;
     int loop = 0;
@@ -887,8 +1257,9 @@ int main(int argc, char **argv) {
             }
         }
         loop++;
-        if (loop % 120 == 0)   // 约每小时一条心跳，证明守护仍在
-            vd_log("[beat] alive loops=%d bases=%d", loop, g_nbase);
+        __atomic_store_n(&g_loop_beat_ms, vd_now_ms(), __ATOMIC_RELAXED);   // 喂狗
+        if (loop % 120 == 0)   // 约每两小时一条心跳（30s × 120），证明守护仍在
+            vd_log("[beat] alive loops=%d lines=%ld bases=%d", loop, g_emit_count, g_nbase);
         for (int i = 0; i < VD_SAMPLE_SEC && g_run; i++) sleep(1);
     }
     vd_log("videodiagd exit");
