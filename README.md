@@ -115,6 +115,15 @@ iPhone 15 Pro / iOS 17.2.1 / RootHide：用一段时间后相册视频播不了�
 
 ## 版本
 
+- 0.1.0+build.10：注入层补强（build.9 微信侧日志 12-22~12-23 驱动）。① **修探针视频生成**：
+  `.mp4` 路径却用 `AVFileTypeQuickTimeMovie`，每次启动 `status=3`（失败）→ 试播探针全程停用；
+  改 `AVFileTypeMPEG4` 并记录 writer 错误。② **新增 `[auth]` 相册授权自报**：每次启动记一条、
+  心跳里变化时再记、取证必记——`+[PHPhotoLibrary authorizationStatus]` 在微信里的 IMP 归属
+  `BioProtectPhotosProtection.dylib`（应用锁的相册保护模块），若故障时读到 1=受限/2=拒绝而系统设置
+  是允许，就是它在进程内改了授权答案；两个授权方法分开读，不一致即 hook 铁证。③ hook 判据按地址
+  归属兜底：dlsym 到的地址不在系统映像/查不到映像 = 疑似 hook 跳板（实机微信里 `AudioUnitSetProperty`
+  每次启动地址都不同、不在共享缓存段，被 hook 了但首条指令不是 B/BL，旧判据漏报）。④ LOAD 行
+  uptime 单位修正、`ExtAudioFileCreateNew` 换成真实导出符号 `ExtAudioFileCreateWithURL`。
 - 0.1.0+build.9：守护两处健壮性（build.8 实机反馈）。① Filza 删掉 `sampler.log` 后守护
   一直往已 unlink 的 inode 里写、文件永不重建（重装插件才恢复）——现在每 60 条输出检查一次
   文件存在性，被删即自动重建并记 `[log]` 行；② containermanagerd 实机存在两个同名常驻进程，

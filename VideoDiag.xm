@@ -284,6 +284,32 @@ static NSString *vd_basename(NSString *path) {
     return b ?: path;
 }
 
+// 某方法当前 IMP 落在哪个映像里（被哪个插件接管）
+static NSString *vd_imp_owner(Class cls, SEL sel) {
+    Method m = class_getClassMethod(cls, sel) ?: class_getInstanceMethod(cls, sel);
+    if (!m) return @"(no method)";
+    Dl_info d;
+    if (!dladdr((void *)vd_strip_pac((uintptr_t)method_getImplementation(m)), &d) || !d.dli_fname)
+        return @"(非映像地址)";
+    return vd_basename([NSString stringWithUTF8String:d.dli_fname]);
+}
+
+// 相册授权状态自报。build.9 微信侧实机：`+[PHPhotoLibrary authorizationStatus]` 的 IMP 归属
+// BioProtectPhotosProtection.dylib（应用锁的「相册保护」模块）。若故障时这里读到 1=受限/2=拒绝，
+// 而系统设置里相册权限是允许——就是插件在进程内把授权答案改了。两个方法分开读：插件通常只
+// hook 旧的那个，两者不一致本身就是 hook 的铁证。
+static NSString *vd_auth_line(void) {
+    long s = (long)[PHPhotoLibrary authorizationStatus];
+    long s2 = -1;
+    if ([PHPhotoLibrary respondsToSelector:@selector(authorizationStatusForAccessLevel:)])
+        s2 = (long)[PHPhotoLibrary authorizationStatusForAccessLevel:PHAccessLevelReadWrite];
+    return [NSString stringWithFormat:
+        @"[auth] 相册授权 status=%ld accessLevel(readWrite)=%ld  (0=未决定 1=受限 2=拒绝 3=允许 4=仅选中)  IMP: authorizationStatus<-%@  ForAccessLevel<-%@",
+        s, s2,
+        vd_imp_owner([PHPhotoLibrary class], @selector(authorizationStatus)),
+        vd_imp_owner([PHPhotoLibrary class], @selector(authorizationStatusForAccessLevel:))];
+}
+
 static void vd_collect_dyld(void) {
     NSMutableString *o = [NSMutableString new];
     uint32_t n = _dyld_image_count();
@@ -361,7 +387,7 @@ static void vd_collect_prologues(void) {
         "VTDecompressionSessionInvalidate", "CVPixelBufferCreate",
         "CMSampleBufferCreateForImageBuffer", "AudioUnitSetProperty",
         "AudioComponentInstanceNew", "AudioQueueStart", "AudioQueueNewOutput",
-        "AudioUnitRender", "ExtAudioFileCreateNew", "CMBlockBufferCreateContiguous"
+        "AudioUnitRender", "ExtAudioFileCreateWithURL", "CMBlockBufferCreateContiguous"
     };
     NSMutableString *o = [NSMutableString new];
     [o appendString:@"C function prologues (B/BL first-insn = substrate hook suspect):\n"];
@@ -373,10 +399,23 @@ static void vd_collect_prologues(void) {
         //   崩在启动 15s 采集块的 ldr [x0]，x0 即签名指针原值 0x6f118001b9194be8）
         uintptr_t a = vd_strip_pac((uintptr_t)h);
         uint32_t insn = *(volatile uint32_t *)a;
-        const char *tag = "";
-        if ((insn & 0xFC000000) == 0x14000000) tag = "  ** B-HOOK **";
-        else if ((insn & 0xFC000000) == 0x94000000) tag = "  ** BL-HOOK **";
-        [o appendFormat:@"  %-40s %p insn=%08x%s\n", fns[i], (void *)a, insn, tag];
+        NSString *tag = @"";
+        if ((insn & 0xFC000000) == 0x14000000) tag = @"  ** B-HOOK **";
+        else if ((insn & 0xFC000000) == 0x94000000) tag = @"  ** BL-HOOK **";
+        // 地址归属：正常系统函数落在共享缓存里的系统映像（地址跨启动稳定）；hook 跳板是运行期
+        // 另开的页。build.9 微信侧实机：AudioUnitSetProperty 每次启动地址都不同且不在共享缓存段
+        // （被 hook 了），但首条指令不是 B/BL，旧判据漏报——所以按地址归属兜底判。
+        Dl_info di;
+        NSString *owner = @"(非映像地址)";
+        if (dladdr((void *)a, &di) && di.dli_fname) {
+            NSString *f = [NSString stringWithUTF8String:di.dli_fname];
+            owner = vd_basename(f);
+            BOOL sys = [f hasPrefix:@"/System/Library/"] || [f hasPrefix:@"/usr/lib/"];
+            if (!sys && ![tag containsString:@"HOOK"]) tag = @"  ** 非系统映像（疑似 hook）**";
+        } else if (![tag containsString:@"HOOK"]) {
+            tag = @"  ** 非映像地址：疑似 hook 跳板 **";
+        }
+        [o appendFormat:@"  %-40s %p insn=%08x  <- %@%@\n", fns[i], (void *)a, insn, owner, tag];
     }
     vd_prologue_summary = o;
 }
@@ -658,6 +697,7 @@ static void vd_forensics(NSString *reason, AVPlayerItem *item) {
         }
         vd_log(@"===== FORENSICS reason=%@ =====", reason);
         vd_log(@"%@", vd_metrics_line());
+        vd_log(@"%@", vd_auth_line());
         vd_log(@"%@", vd_dyld_summary ?: @"[dyld] (unavailable)");
         vd_log(@"%@", vd_imp_summary ?: @"[imp] (unavailable)");
         vd_log(@"%@", vd_prologue_summary ?: @"[prologue] (unavailable)");
@@ -682,8 +722,10 @@ static void vd_generate_probe(void) {
         [[NSFileManager defaultManager] removeItemAtPath:p error:nil];
 
         NSError *err = nil;
+        // 文件类型必须与扩展名配套：.mp4 配 AVFileTypeMPEG4。build.9 实机（微信侧日志）用
+        // QuickTimeMovie 配 .mp4 → status=3(Failed) 每次启动都失败，试播探针全程停用。
         AVAssetWriter *w = [[AVAssetWriter alloc] initWithURL:[NSURL fileURLWithPath:p]
-                                                      fileType:AVFileTypeQuickTimeMovie
+                                                      fileType:AVFileTypeMPEG4
                                                          error:&err];
         if (!w) { vd_log(@"[probe-gen] writer create failed: %@", err); return; }
         NSDictionary *settings = @{
@@ -730,9 +772,10 @@ static void vd_generate_probe(void) {
             int spins = 0;
             while (!in.readyForMoreMediaData && spins++ < 500)
                 [NSThread sleepForTimeInterval:0.01];
-            [in appendSampleBuffer:sb];
+            BOOL appended = [in appendSampleBuffer:sb];
             if (sb) CFRelease(sb);
             CVPixelBufferRelease(pb);
+            if (!appended) { vd_log(@"[probe-gen] append failed at frame %d: %@", i, w.error ?: @"-"); break; }
         }
         [in markAsFinished];
         [w endSessionAtSourceTime:CMTimeMake(60, 30)];
@@ -740,8 +783,9 @@ static void vd_generate_probe(void) {
             dispatch_async(vd_q, ^{
                 vd_probe_ready = (w.status == AVAssetWriterStatusCompleted) ? 1 : 0;
                 NSDictionary *st2 = [[NSFileManager defaultManager] attributesOfItemAtPath:p error:nil];
-                vd_log(@"[probe-gen] status=%ld size=%llu ready=%d —— 探针视频生成%@",
+                vd_log(@"[probe-gen] status=%ld size=%llu ready=%d err=%@ —— 探针视频生成%@",
                     (long)w.status, (unsigned long long)(st2.fileSize), vd_probe_ready,
+                    w.error ?: @"-",
                     vd_probe_ready ? @"完成" : @"失败（试播探针停用）");
             });
         }];
@@ -890,6 +934,10 @@ static void vd_generate_probe(void) {
 
 static void vd_heartbeat_once(void) {
     vd_log(@"%@", vd_metrics_line());
+    // 相册授权状态只在变化时记一条（故障发生的那一刻如果它变了，这里会留下时间点）
+    static NSString *lastAuth = nil;
+    NSString *auth = vd_auth_line();
+    if (![auth isEqualToString:lastAuth]) { vd_log(@"%@", auth); lastAuth = auth; }
     NSFileManager *fm = [NSFileManager defaultManager];
     // 触发文件两处都认：固定 Library/Logs（README 写法）与实际日志文件旁边
     NSMutableArray<NSString *> *trigs = [NSMutableArray arrayWithObject:
@@ -934,7 +982,7 @@ static void vd_heartbeat_once(void) {
 
         NSString *bid = [NSBundle mainBundle].bundleIdentifier ?: @"(none)";
         vd_log(@"===== LOAD VideoDiag build=%s proc=%@ pid=%d bundle=%@ uptime=%.1fh =====",
-            VD_STR(VD_BUILD), NSProcessInfo.processInfo.processName, getpid(), bid, vd_uptime());
+            VD_STR(VD_BUILD), NSProcessInfo.processInfo.processName, getpid(), bid, vd_uptime() / 3600.0);
         vd_log(@"[log] file=%@", vd_log_path ?: @"(none: 文件写入全部失败，仅 os_log)");
 
         NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
@@ -963,6 +1011,7 @@ static void vd_heartbeat_once(void) {
             vd_collect_prologues();
             for (NSString *l in [vd_prologue_summary componentsSeparatedByString:@"\n"])
                 if (l.length) vd_log(@"%@", l);
+            vd_log(@"%@", vd_auth_line());
             vd_generate_probe();
         });
 
