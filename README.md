@@ -85,8 +85,9 @@ iPhone 15 Pro / iOS 17.2.1 / RootHide：用一段时间后相册视频播不了�
 | 有 `[inject] MobileSlideShow … 注入层未上报` | 相册在运行但 tweak 没进相册进程 | build.7 起 dylib 已改链 roothide substrate stub；仍出现则查 Bootstrap App List 里相册是否被关 |
 | 有 `[inject] WeChat … 注入层未上报` | 微信没开注入 | RootHide Bootstrap → App List → 微信 → 打开注入开关 → 彻底退出微信重开 |
 | 有 `[tweak] LOADED` 没有 `combined-*.log` | 先看 sampler.log 的 `[agg] 第 N 轮 …` 与 `[fdscan]` 两行 | `在用的日志源 0 个` + `进程里没有打开着的 VideoDiag.log` = 注入层没写出文件（把 `[fdscan]` 行取回）；`注入层日志打开在：<路径>` 却没有 combined = 路径不在扫描范围，把该行取回；完全没有 `[agg] 第 N 轮` 行 = 守护没在聚合，看 `[beat]` 是否还在 |
-| 只有 `snapshot-*.txt`，`sampler.log` 和 `combined-*.log` 都不出现，快照里没有"最近崩溃报告"一节 | build.9/10 守护冻结（日志锁死锁，sampler.log 被删即触发） | 装 build.11 |
-| sampler.log 里出现 `[watchdog] 主循环已 … 秒没有推进` | 守护卡死，被看门狗重启（24 小时内最多 3 次，之后只记录） | 设置 → 分析数据里取 `videodiagd-*.ips` 发回来，里面有卡死时各线程的栈 |
+| 只有 `snapshot-*.txt`，`sampler.log` 和 `combined-*.log` 都不出现，快照里没有"最近崩溃报告"一节 | build.9/10 守护冻结（日志锁死锁，sampler.log 被删即触发） | 装 build.11 或更新 |
+| sampler.log 里出现 `[watchdog] 主循环已 … 秒没有推进` | 守护卡死，被看门狗重启（24 小时内最多 3 次，之后只记录）。**build.11 在设备休眠 ≥15 分钟后醒来会误报这一行**（把休眠算进了卡死时间），build.12 起不会 | build.12 起再出现才是真卡死：设置 → 分析数据里取 `videodiagd-*.ips` 发回来，里面有卡死时各线程的栈 |
+| 有 `[fdscan] … 有路径的文件=0` 而没有 `注入层日志打开在：` | build.11 的 fd 扫描用错了个内核参数（从未工作过），不能据此判断注入层没写日志 | 装 build.12 |
 
 ## 复发时照做的阶梯（零安装，配合本工具）
 
@@ -137,6 +138,16 @@ iPhone 15 Pro / iOS 17.2.1 / RootHide：用一段时间后相册视频播不了�
 
 ## 版本
 
+- 0.1.0+build.12：build.11 实机首日（12-26 06:35 装 → 12-27 04:51 取样）暴露的三处缺陷。
+  ① **看门狗误杀**（实机 4 次"卡死"、3 次 abort 重启）：Darwin 的 CLOCK_MONOTONIC 在整机休眠时照走，
+  主循环的 sleep(1) 随休眠冻住——设备睡 ≥15 分钟一醒来，看门狗若先于主循环被调度就把它当"卡死"并
+  abort，24 小时重启额度当天用光。改用 CLOCK_UPTIME_RAW（休眠不计，只算清醒时间）。
+  ② **[fdscan] 从未工作**：路径 flavor 用错——PROC_PIDFDVNODEPATHINFO 属于 `proc_pidfdinfo`（=2），
+  不是 `proc_pidinfo` 的 3（那是 TBSDINFO）；且 vnode 的 `proc_fdtype` 是 1 不是 0（0=ATALK）。
+  实机因此恒报"有路径的文件=0"。改用 `proc_pidfdinfo(pid, fd, PROC_PIDFDVNODEPATHINFO, …)`，vnode 判 type==1。
+  ③ **探针视频生成仍然失败**（build.10 改 MPEG4 后换了个错：append failed at frame 0，-12780）：
+  改走 `AVAssetWriterInputPixelBufferAdaptor` 的 `appendPixelBuffer:withPresentationTime:` + 缓冲池。
+  注入层只改了探针生成这一处。
 - 0.1.0+build.11：**修"sampler.log 与 combined-*.log 一直不生成"（实机 12-21～12-26 零产出）**。
   根因是 build.9 自己引入的：为"日志被删后自动重建"加的检查，在抱着日志锁的时候又去写一行日志，
   而写日志要再拿同一把非递归锁 → 守护在启动第一行（hello）就永久冻结，不崩、不退出、只是不再产出；

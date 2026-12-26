@@ -50,12 +50,19 @@
 extern int proc_listallpids(void *buffer, int buffersize);
 extern int proc_name(int pid, void *buffer, uint32_t buffersize);
 extern int proc_pidinfo(int pid, int flavor, uint64_t arg, void *buffer, int buffersize);
+extern int proc_pidfdinfo(int pid, int fd, int flavor, void *buffer, int buffersize);
 extern int proc_pid_rusage(int pid, int flavor, void *buffer);
 #ifndef PROC_PIDLISTFDS
 #define PROC_PIDLISTFDS 1
 #endif
+// 两个 flavor 命名空间编号不同：proc_pidfdinfo 的 PROC_PIDFDVNODEPATHINFO=2
+// （proc_pidinfo 的 3 是 PROC_PIDTBSDINFO，不是 fd 路径——build.11 用错，npath 恒 0）
 #ifndef PROC_PIDFDVNODEPATHINFO
-#define PROC_PIDFDVNODEPATHINFO 3
+#define PROC_PIDFDVNODEPATHINFO 2
+#endif
+// proc_fdinfo.proc_fdtype：1=vnode（普通文件）、2=socket……0 是已废弃的 ATALK（build.11 误当 vnode）
+#ifndef PROX_FDTYPE_VNODE
+#define PROX_FDTYPE_VNODE 1
 #endif
 
 #define VD_STR2(x) #x
@@ -77,9 +84,9 @@ extern int proc_pid_rusage(int pid, int flavor, void *buffer);
 #define VD_MAX_BASES   6
 #define VD_RING        400            // 内存里保留的最近日志行数（快照 / 文件重建回放用）
 #define VD_RING_LINE   768
-#define VD_WATCHDOG_SEC 900           // 主循环这么久（单调时钟）不推进 = 卡死
+#define VD_WATCHDOG_SEC 900           // 主循环这么久（休眠不计的时钟）不推进 = 卡死
 #define VD_WATCHDOG_MAX 3             // 24 小时内最多 abort 这么多次（防必现卡死刷崩溃报告）
-#define VD_FDVI_BUF    (16 * 1024)    // proc_pidinfo(PROC_PIDFDVNODEPATHINFO) 缓冲区（结构体约 5~6KB，留余量）
+#define VD_FDVI_BUF    (16 * 1024)    // proc_pidfdinfo(PROC_PIDFDVNODEPATHINFO) 缓冲区（结构体 2~4KB，留余量）
 #define VD_TAIL_BYTES  (12 * 1024)    // 快照里每份注入层日志附带的尾部长度
 
 struct basedir {
@@ -749,16 +756,20 @@ static void vd_agg_pull(struct agg_off *slot, size_t srcsize, const char *contna
 // ------------------------------------------------------ 4a) 按文件描述符找日志
 // 容器扫描之外的第二条路：直接问内核"注入宿主进程打开着的文件里有没有 VideoDiag.log、路径是什么"
 // （build.8~10 实机：combined-mobileslideshow.log 一直没出现，相册侧日志到底在哪没有证据）。
-// proc_pidinfo(PROC_PIDLISTFDS) 列 fd，proc_pidinfo(PROC_PIDFDVNODEPATHINFO) 取每个 fd 的 vnode 路径。
-// 后者的结构体布局随内核版本变过（路径在 vi_path[MAXPATHLEN]，位于 vnode_info 末尾），这里不依赖布局：
-// 缓冲区给足、清零，调用后在返回的字节里逐个看 NUL 分隔的串——以 '/' 开头且以 "/VideoDiag.log"
-// 结尾的是目标；其中最长的一个留作"路径样本"（验证解析是否正确）。
+// proc_pidinfo(PROC_PIDLISTFDS) 列 fd，proc_pidfdinfo(pid, fd, PROC_PIDFDVNODEPATHINFO=2) 取路径。
+// 返回的 struct vnode_fdinfowithpath 布局随内核版本变过（路径 vnode_info_path.vip_path[MAXPATHLEN]
+// 在两段结构体的最后），这里不依赖布局：缓冲区给足、清零，调用后在返回的字节里逐个看 NUL 分隔的串——
+// 以 '/' 开头且以 "/VideoDiag.log" 结尾的是目标；其中最长的一个留作"路径样本"（验证解析是否正确）。
+// build.11 实机教训：① 这个 flavor 属于 proc_pidfdinfo（=2），不是 proc_pidinfo（3 是 TBSDINFO），
+// 用错时每次调用都失败 npath=0；② proc_fdinfo.proc_fdtype 的 vnode 是 1 不是 0（0=ATALK）。
+// 两条叠加 → 实机 [fdscan] 恒为 "fds=3 有路径的文件=0"，等于从未工作过。
 
 struct fdscan { int nfd; int npath; char path[1024]; char sample[512]; };
-struct vd_fdinfo { int32_t fd; uint32_t type; };   // struct proc_fdinfo；type 0 = vnode（文件）
+struct vd_fdinfo { int32_t fd; uint32_t type; };   // struct proc_fdinfo；type 1 = vnode（文件）
 
 static int vd_fd_scan_pid(int pid, struct fdscan *out) {
     memset(out, 0, sizeof(*out));
+    // 传 NULL 时内核回 (fd 表槽位数 + 20) * 8 字节
     int bytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, NULL, 0);
     if (bytes <= 0) return -1;
     int cap = bytes / 8 + 32;
@@ -771,9 +782,9 @@ static int vd_fd_scan_pid(int pid, struct fdscan *out) {
     out->nfd = got;
     size_t best = 0;
     for (int i = 0; i < got; i++) {
-        if (fds[i].type != 0) continue;   // socket/pipe 等没有文件路径
+        if (fds[i].type != PROX_FDTYPE_VNODE) continue;   // socket/pipe 等没有文件路径
         memset(buf, 0, VD_FDVI_BUF);
-        int ret = proc_pidinfo(pid, PROC_PIDFDVNODEPATHINFO, (uint64_t)fds[i].fd, buf, VD_FDVI_BUF);
+        int ret = proc_pidfdinfo(pid, fds[i].fd, PROC_PIDFDVNODEPATHINFO, buf, VD_FDVI_BUF);
         if (ret <= 0) continue;
         if (ret > VD_FDVI_BUF) ret = VD_FDVI_BUF;
         out->npath++;
@@ -1081,11 +1092,23 @@ static void vd_snapshot(const char *why) {
 
 // build.9 实机事故：一行递归加锁让守护冻结 5 天，外部没有任何征兆（不崩、不退出、只是不再产出）。
 // 主循环每轮刷新 g_loop_beat_ms；看门狗线程发现它 VD_WATCHDOG_SEC 没动就 abort —— launchd KeepAlive
-// 拉起新进程，崩溃报告里留着卡死时各线程的栈。用单调时钟：设备整机休眠时它不走，不会误杀。
+// 拉起新进程，崩溃报告里留着卡死时各线程的栈。
+// build.11 实机教训：Darwin 的 CLOCK_MONOTONIC 在整机休眠时**照走**（man: will continue to
+// increment while the system is asleep），而主循环的 sleep(1) 随休眠冻住——设备睡 ≥15 分钟后
+// 一醒来，看门狗若先于主循环被调度，就把这段睡眠算成"卡死"并 abort（12-26 一天误杀 3 次，
+// 24 小时重启额度当天用光，之后看门狗形同虚设）。改用 CLOCK_UPTIME_RAW（mach_absolute_time，
+// 休眠时不走），只累计清醒时间。
 static volatile uint64_t g_loop_beat_ms = 0;
 static int g_watchdog_armed = 1;
 
-static uint64_t vd_now_ms(void) { return (uint64_t)(vd_mono() * 1000.0); }
+static uint64_t vd_now_ms(void) {
+    struct timespec ts;
+#ifdef CLOCK_UPTIME_RAW
+    if (clock_gettime(CLOCK_UPTIME_RAW, &ts) != 0)
+#endif
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
+}
 
 // 节流计数文件 <logdir>/.watchdog（内容 "<次数> <墙钟秒>"）：24 小时内最多 abort VD_WATCHDOG_MAX 次，
 // 防止"必现卡死 → 重启 → 再卡死"把崩溃报告刷满。bump=0 只读当前计数；bump=1 计数加一并写回。

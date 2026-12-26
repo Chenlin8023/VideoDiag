@@ -741,41 +741,51 @@ static void vd_generate_probe(void) {
                                                                 outputSettings:settings];
         in.expectsMediaDataInRealTime = NO;
         [w addInput:in];
+        // build.11 实机：把 CVPixelBuffer 包成 CMSampleBuffer 直接 appendSampleBuffer 仍然失败
+        // （append failed at frame 0: AVErrorUnknown -11800 / OSStatus -12780，FigFormatWriter 拒收），
+        // 探针视频从没生成成功过（[probe] probe file unavailable）。改走 Apple 文档的像素缓冲
+        // 适配器路径（AVAssetWriterInputPixelBufferAdaptor appendPixelBuffer:withPresentationTime:），
+        // 并优先用适配器自带的缓冲池（池建出来的缓冲属性一定与 input 要求匹配）。
+        NSDictionary *pbAttr = @{
+            (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+            (id)kCVPixelBufferWidthKey: @320,
+            (id)kCVPixelBufferHeightKey: @180,
+        };
+        AVAssetWriterInputPixelBufferAdaptor *ad =
+            [AVAssetWriterInputPixelBufferAdaptor assetWriterInputPixelBufferAdaptorWithAssetWriterInput:in
+                                                                         sourcePixelBufferAttributes:pbAttr];
         if (![w startWriting]) { vd_log(@"[probe-gen] startWriting failed: %@", w.error); return; }
         [w startSessionAtSourceTime:CMTimeMake(0, 30)];
 
         for (int i = 0; i < 60; i++) {
             CVPixelBufferRef pb = NULL;
-            CVReturn cr = CVPixelBufferCreate(kCFAllocatorDefault, 320, 180,
-                kCVPixelFormatType_32BGRA, NULL, &pb);
+            CVReturn cr = kCVReturnError;
+            if (ad.pixelBufferPool)
+                cr = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, ad.pixelBufferPool, &pb);
+            if (!pb)
+                cr = CVPixelBufferCreate(kCFAllocatorDefault, 320, 180,
+                    kCVPixelFormatType_32BGRA, NULL, &pb);
             if (cr != kCVReturnSuccess || !pb) { vd_log(@"[probe-gen] pb create %d", cr); break; }
             CVPixelBufferLockBaseAddress(pb, 0);
             uint8_t *base = (uint8_t *)CVPixelBufferGetBaseAddress(pb);
             size_t stride = CVPixelBufferGetBytesPerRow(pb);
-            for (size_t y = 0; y < 180; y++) {
+            size_t h = CVPixelBufferGetHeight(pb);
+            for (size_t y = 0; y < h; y++) {
                 uint8_t *row = base + y * stride;
                 memset(row, (uint8_t)((y * 4 + i * 8) & 0xff), stride);
             }
             CVPixelBufferUnlockBaseAddress(pb, 0);
 
-            CMFormatDescriptionRef fd = NULL;
-            CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, pb, &fd);
-            CMSampleTimingInfo ti;
-            ti.duration = CMTimeMake(1, 30);
-            ti.presentationTimeStamp = CMTimeMake(i, 30);
-            ti.decodeTimeStamp = kCMTimeInvalid;
-            CMSampleBufferRef sb = NULL;
-            CMSampleBufferCreateForImageBuffer(kCFAllocatorDefault, pb, TRUE, NULL, NULL,
-                fd, &ti, &sb);
-            if (fd) CFRelease(fd);
-
             int spins = 0;
             while (!in.readyForMoreMediaData && spins++ < 500)
                 [NSThread sleepForTimeInterval:0.01];
-            BOOL appended = [in appendSampleBuffer:sb];
-            if (sb) CFRelease(sb);
+            BOOL appended = [ad appendPixelBuffer:pb withPresentationTime:CMTimeMake(i, 30)];
             CVPixelBufferRelease(pb);
-            if (!appended) { vd_log(@"[probe-gen] append failed at frame %d: %@", i, w.error ?: @"-"); break; }
+            if (!appended) {
+                vd_log(@"[probe-gen] append failed at frame %d: %@ status=%ld",
+                    i, w.error ?: @"-", (long)w.status);
+                break;
+            }
         }
         [in markAsFinished];
         [w endSessionAtSourceTime:CMTimeMake(60, 30)];

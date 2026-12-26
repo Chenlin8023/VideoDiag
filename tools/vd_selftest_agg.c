@@ -41,7 +41,8 @@
 #define VD_RING_LINE     768
 #define VD_FDVI_BUF      (16 * 1024)
 #define PROC_PIDLISTFDS  1
-#define PROC_PIDFDVNODEPATHINFO 3
+#define PROC_PIDFDVNODEPATHINFO 2
+#define PROX_FDTYPE_VNODE 1
 
 #define OS_LOG_DEFAULT 0
 #define os_log(...) ((void)0)
@@ -93,12 +94,21 @@ int proc_pidinfo(int pid, int flavor, uint64_t arg, void *buffer, int buffersize
         }
         return n * 8;
     }
+    errno = EINVAL;
+    return -1;
+}
+
+// 与 xnu 一致：路径 flavor 属于 proc_pidfdinfo（=2），vnode 的 proc_fdtype 是 1
+int proc_pidfdinfo(int pid, int fd, int flavor, void *buffer, int buffersize);
+int proc_pidfdinfo(int pid, int fd, int flavor, void *buffer, int buffersize) {
+    (void)pid;
+    if (g_fake_fail) { errno = ESRCH; return -1; }
     if (flavor == PROC_PIDFDVNODEPATHINFO) {
         if (buffersize < FS_SIZE) { errno = ENOMEM; return -1; }
         const struct fakefd *ff = NULL;
         for (int i = 0; i < g_nfake; i++)
-            if (g_fake[i].fd == (int)arg) { ff = &g_fake[i]; break; }
-        if (!ff || ff->type != 0) { errno = EBADF; return -1; }
+            if (g_fake[i].fd == fd) { ff = &g_fake[i]; break; }
+        if (!ff || ff->type != PROX_FDTYPE_VNODE) { errno = EBADF; return -1; }
         uint8_t *b = (uint8_t *)buffer;   // 调用方已清零（与 xnu 的 bzero 对应）
         // vnode_info 头部的状态字段：非零字节，并掺一个 "NUL '/' NUL" 干扰串
         for (int i = 0; i < 48; i++) b[i] = (uint8_t)(i * 3 + 1);
@@ -106,7 +116,7 @@ int proc_pidinfo(int pid, int flavor, uint64_t arg, void *buffer, int buffersize
         strcpy((char *)b + FS_OFF_STATFS, ff->statfs);
         strcpy((char *)b + FS_OFF_NAME, ff->name);
         strcpy((char *)b + FS_OFF_PATH, ff->path);
-        // vi_path 之后的 proc_fileinfo：同样掺一个以 '/' 开头的短串
+        // vip_path 之后的 proc_fileinfo：同样掺一个以 '/' 开头的短串
         b[FS_OFF_PFI + 8] = 0; b[FS_OFF_PFI + 9] = '/'; b[FS_OFF_PFI + 10] = 'x'; b[FS_OFF_PFI + 11] = 0;
         return FS_SIZE;
     }
@@ -184,10 +194,10 @@ static int sampler_has(const char *needle) {
 
 static void fd_table(const char *video_path) {
     g_nfake = 0;
-    g_fake[g_nfake++] = (struct fakefd){ 0, 0, "/", "sandbox.log", "/private/var/mobile/Library/Logs/sandbox.log" };
-    g_fake[g_nfake++] = (struct fakefd){ 1, 1, "", "", "" };   // socket：没有路径
-    g_fake[g_nfake++] = (struct fakefd){ 3, 0, "/", "VideoDiag.log", video_path ? video_path : "" };
-    g_fake[g_nfake++] = (struct fakefd){ 7, 0, "/", "x.sqlite",
+    g_fake[g_nfake++] = (struct fakefd){ 0, 1, "/", "sandbox.log", "/private/var/mobile/Library/Logs/sandbox.log" };
+    g_fake[g_nfake++] = (struct fakefd){ 1, 2, "", "", "" };   // socket（type 2）：没有路径
+    g_fake[g_nfake++] = (struct fakefd){ 3, 1, "/", "VideoDiag.log", video_path ? video_path : "" };
+    g_fake[g_nfake++] = (struct fakefd){ 7, 1, "/", "x.sqlite",
         "/private/var/mobile/Containers/Data/Application/AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE/Library/Caches/x.sqlite" };
 }
 
